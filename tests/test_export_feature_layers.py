@@ -69,7 +69,8 @@ def make_portal(items, services, page_size=2, bad_token=False):
 
 
 ITEMS = [
-    {"id": "a1", "title": "Parcels", "type": "Feature Service", "url": SERVER + "/Parcels/FeatureServer"},
+    {"id": "a1", "title": "Parcels", "type": "Feature Service", "url": SERVER + "/Parcels/FeatureServer",
+     "owner": "gis_admin", "created": 1700000000000, "modified": 1710000000000},
     {"id": "b2", "title": "Roads & Rails", "type": "Feature Service", "url": SERVER + "/Transport/FeatureServer"},
     {"id": "c3", "title": "A map", "type": "Web Map", "url": ""},  # filtered out: not a Feature Service
     {"id": "d4", "title": "Broken", "type": "Feature Service", "url": SERVER + "/Broken/FeatureServer"},
@@ -123,7 +124,7 @@ class RunTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.out = os.path.join(self.tmp.name, "shp")
-        self.csv = os.path.join(self.out, "export_progress.csv")
+        self.csv = os.path.join(self.out, "feature_layers.csv")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -155,6 +156,11 @@ class RunTests(unittest.TestCase):
         self.assertEqual(len(rows), 6, "4 layers + 1 table + 1 unreadable service; group layer and web map left out")
 
         parcels = rows[("a1", "0")]
+        self.assertEqual(parcels["item_name"], "Parcels")
+        self.assertEqual(parcels["item_url"], SERVER + "/Parcels/FeatureServer")
+        self.assertEqual(parcels["owner"], "gis_admin")
+        self.assertEqual(parcels["created"], efl.portal_time(1700000000000))
+        self.assertRegex(parcels["modified"], r"^2024-03-\d\dT")
         self.assertEqual(parcels["status"], "DONE")
         self.assertEqual(parcels["layer_name"], "Parcels")
         self.assertEqual(parcels["filename"], "Parcels.shp", "single-layer service named after the item")
@@ -202,16 +208,86 @@ class RunTests(unittest.TestCase):
         self.main(fake4, make_portal(ITEMS, SERVICES), "--force")
         self.assertEqual(len([c for c in fake4.calls if c[0] == "export"]), 4)
 
-    def test_list_only_exports_nothing(self):
+    def searched(self, portal):
+        return any(u.endswith("/sharing/rest/search") for u, _ in portal.seen)
+
+    def set_status(self, key, status):
+        with open(self.csv, newline="", encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        for r in rows:
+            if (r["item_id"], r["layer_id"]) == key:
+                r["status"] = status
+        with open(self.csv, "w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.DictWriter(fh, fieldnames=efl.CSV_COLUMNS)
+            w.writeheader()
+            w.writerows(rows)
+
+    def test_interrupted_run_resumes_from_the_csv_without_searching(self):
+        self.main(make_fake_arcpy(COUNTS), make_portal(ITEMS, SERVICES), "--query-only")
+        self.set_status(("a1", "0"), "DONE")
+        open(os.path.join(self.out, "Parcels.shp"), "w").close()
+        self.set_status(("b2", "0"), "EXPORTING")  # the run was killed during this layer
+
+        # the portal now has a new layer, which a resume does not look for
+        items = ITEMS + [{"id": "f6", "title": "New", "type": "Feature Service", "url": SERVER + "/New/FeatureServer"}]
+        services = dict(SERVICES, **{SERVER + "/New/FeatureServer": {"layers": [{"id": 0, "name": "New"}]}})
+        counts = dict(COUNTS, **{SERVER + "/New/FeatureServer/0": 1})
+        fake, portal = make_fake_arcpy(counts), make_portal(items, services)
+        with self.assertLogs("export_feature_layers", "INFO") as logs:
+            code = self.main(fake, portal)
+        self.assertFalse(self.searched(portal), "a resume reads the CSV instead of searching the portal")
+        self.assertTrue(any("interrupted" in m for m in logs.output))
+        exported = [c[1] for c in fake.calls if c[0] == "export"]
+        self.assertEqual(exported, [SERVER + "/Transport/FeatureServer/0", SERVER + "/Transport/FeatureServer/1",
+                                    SERVER + "/Parcels2/FeatureServer/3"], "DONE is skipped, the rest run in CSV order")
+        rows = self.rows()
+        self.assertEqual(rows[("b2", "0")]["status"], "DONE")
+        self.assertNotIn(("f6", "0"), rows)
+        self.assertEqual(code, 1, "the unreadable service can only be retried with --refresh")
+
+        fake2, portal2 = make_fake_arcpy(counts), make_portal(items, services)
+        self.main(fake2, portal2, "--refresh")
+        self.assertTrue(self.searched(portal2))
+        self.assertEqual([c[1] for c in fake2.calls if c[0] == "export"], [SERVER + "/New/FeatureServer/0"],
+                         "--refresh adds new layers and keeps DONE ones done")
+
+    def test_finished_csv_exports_nothing(self):
+        self.main(make_fake_arcpy(COUNTS), make_portal(ITEMS[:2], SERVICES))
+        fake, portal = make_fake_arcpy(COUNTS), make_portal(ITEMS[:2], SERVICES)
+        self.assertEqual(self.main(fake, portal), 0)
+        self.assertFalse([c for c in fake.calls if c[0] == "export"])
+        self.assertFalse(self.searched(portal))
+
+    def test_unreadable_csv(self):
+        os.makedirs(self.out)
+        with open(self.csv, "w") as fh:
+            fh.write("a,b\n1,2\n")
         fake = make_fake_arcpy(COUNTS)
-        code = self.main(fake, make_portal(ITEMS, SERVICES), "--list-only", "--owner", "gis", "--query", "tags:x")
+        self.assertEqual(self.main(fake, make_portal(ITEMS, SERVICES)), 5)
+        self.assertFalse([c for c in fake.calls if c[0] == "export"])
+        self.assertEqual(self.main(make_fake_arcpy(COUNTS), make_portal(ITEMS, SERVICES), "--refresh"), 1)
+        self.assertEqual(len(self.rows()), 6, "--refresh rebuilt the CSV")
+
+    def test_query_only_exports_nothing(self):
+        fake = make_fake_arcpy(COUNTS)
+        code = self.main(fake, make_portal(ITEMS, SERVICES), "--query-only", "--owner", "gis", "--query", "tags:x")
         self.assertEqual(code, 1)  # the unreadable service
         self.assertFalse([c for c in fake.calls if c[0] == "export"])
         self.assertEqual({r["status"] for r in self.rows().values()}, {"PENDING", "SKIPPED", "FAILED"})
 
+    def test_max_items_limits_the_query(self):
+        portal = make_portal(ITEMS, SERVICES)
+        self.main(make_fake_arcpy(COUNTS), portal, "--query-only", "--max-items", "2")
+        self.assertEqual({k[0] for k in self.rows()}, {"a1", "b2"})
+        nums = [f["num"] for u, f in portal.seen if u.endswith("/search")]
+        self.assertEqual(nums, [2], "asks for no more items than needed")
+        for bad in ("0", "x"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                efl.parse_args(["--portal-url", PORTAL, "--out-dir", "x", "--max-items", bad])
+
     def test_search_filters(self):
         portal = make_portal(ITEMS, SERVICES)
-        self.main(make_fake_arcpy(COUNTS), portal, "--list-only", "--owner", "gis", "--query", 'tags:"x"')
+        self.main(make_fake_arcpy(COUNTS), portal, "--query-only", "--owner", "gis", "--query", 'tags:"x"')
         q = [f for u, f in portal.seen if u.endswith("/search")][0]["q"]
         self.assertEqual(q, 'type:"Feature Service" AND owner:"gis" AND (tags:"x")')
 
@@ -235,7 +311,7 @@ class RunTests(unittest.TestCase):
         sys.modules["arcpy"] = fake
         os.environ["PORTAL_TOKEN"] = "tok"
         try:
-            code = efl.main(["--portal-url", PORTAL, "--out-dir", self.out, "--list-only"],
+            code = efl.main(["--portal-url", PORTAL, "--out-dir", self.out, "--query-only"],
                             transport=make_portal(ITEMS, SERVICES))
         finally:
             del os.environ["PORTAL_TOKEN"]
