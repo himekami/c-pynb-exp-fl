@@ -177,12 +177,19 @@ class RunTests(unittest.TestCase):
         self.assertEqual(parcels["status"], "DONE")
         self.assertEqual(parcels["layer_name"], "Parcels")
         self.assertEqual(parcels["filename"], "Parcels.shp", "single-layer service named after the item")
-        self.assertEqual(parcels["path"], os.path.join(self.out, "Parcels.shp"))
+        self.assertEqual(parcels["path"], os.path.join(self.out, "Parcels", "Parcels.shp"))
         self.assertEqual(parcels["feature_count"], "1200")
         self.assertTrue(os.path.isfile(parcels["path"]))
         self.assertRegex(parcels["progress"], r"^\d+/6$")
 
         self.assertEqual(rows[("e5", "3")]["filename"], "Parcels_2.shp", "duplicate names get a suffix")
+        self.assertEqual(rows[("e5", "3")]["path"], os.path.join(self.out, "Parcels_2", "Parcels_2.shp"))
+        roads_path = rows[("b2", "0")]["path"]
+        self.assertEqual(roads_path, os.path.join(self.out, "Roads_Rails_Roads", "Roads_Rails_Roads.shp"),
+                         "each layer of a service gets its own folder")
+        self.assertTrue(os.path.isfile(roads_path))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "Roads_Rails_Rails", "Roads_Rails_Rails.shp")),
+                         "the failed layer left no shapefile")
         self.assertEqual(rows[("e5", "3")]["layer_url"], SERVER + "/Parcels2/FeatureServer/3")
 
         roads = rows[("b2", "0")]
@@ -211,10 +218,10 @@ class RunTests(unittest.TestCase):
         self.assertEqual(self.rows()[("b2", "1")]["status"], "DONE")
         self.assertEqual(code, 1, "the unreadable service still counts as failed")
 
-        os.remove(os.path.join(self.out, "Parcels.shp"))
+        os.remove(os.path.join(self.out, "Parcels", "Parcels.shp"))
         fake3 = make_fake_arcpy(COUNTS)
         self.main(fake3, make_portal(ITEMS, SERVICES))
-        self.assertEqual([c[2] for c in fake3.calls if c[0] == "export"], [os.path.join(self.out, "Parcels.shp")],
+        self.assertEqual([c[2] for c in fake3.calls if c[0] == "export"], [os.path.join(self.out, "Parcels", "Parcels.shp")],
                          "a DONE layer whose shapefile is gone is exported again, to the same file")
 
         fake4 = make_fake_arcpy(COUNTS)
@@ -238,7 +245,8 @@ class RunTests(unittest.TestCase):
     def test_interrupted_run_resumes_from_the_csv_without_searching(self):
         self.main(make_fake_arcpy(COUNTS), make_portal(ITEMS, SERVICES), "--query-only")
         self.set_status(("a1", "0"), "DONE")
-        open(os.path.join(self.out, "Parcels.shp"), "w").close()
+        os.makedirs(os.path.join(self.out, "Parcels"))
+        open(os.path.join(self.out, "Parcels", "Parcels.shp"), "w").close()
         self.set_status(("b2", "0"), "EXPORTING")  # the run was killed during this layer
 
         # the portal now has a new layer, which a resume does not look for
@@ -293,7 +301,7 @@ class RunTests(unittest.TestCase):
         fake = make_fake_arcpy(COUNTS)
         self.main(fake, make_portal(ITEMS[:2], SERVICES), "--csv-file", custom)
         self.assertTrue(os.path.isfile(custom))
-        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(custom), "Parcels.shp")),
+        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(custom), "Parcels", "Parcels.shp")),
                         "shapefiles go in the CSV's folder")
         self.assertFalse(os.path.exists(self.csv), "the default CSV is not made")
         with open(custom, newline="", encoding="utf-8-sig") as fh:

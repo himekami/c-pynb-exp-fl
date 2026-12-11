@@ -19,7 +19,8 @@ Steps
          *.esri.com), e.g. Living Atlas layers
      --max-items limits how many items are saved.
   2. Iterate through the CSV and export the feature layers to shapefiles, one
-     layer at a time, into the CSV's folder. --sleep pauses between exports
+     layer at a time. Each layer gets its own folder inside the CSV's folder,
+     named after the shapefile: <csv folder>/<name>/<name>.shp. --sleep pauses between exports
      to throttle the run.
   3. After each layer, save its export status in the same CSV, in the status
      column (DONE, FAILED, ...).
@@ -303,7 +304,10 @@ def layers_of_item(client: PortalClient, item: Dict[str, Any]) -> List[Job]:
 
 
 def assign_filenames(jobs: List[Job], out_dir: str) -> None:
-    """Give each job without one a unique shapefile name: <item name>_<layer name>.shp (or just the item name)."""
+    """
+    Give each job without one a unique shapefile name, <item name>_<layer name>.shp
+    (or just the item name), and a path in a folder of its own (layer_path).
+    """
     taken = {j.filename.lower() for j in jobs if j.filename}
     per_item: Dict[str, int] = {}
     for j in jobs:
@@ -325,7 +329,12 @@ def assign_filenames(jobs: List[Job], out_dir: str) -> None:
         j.filename = name
     for j in jobs:
         if j.filename and not j.path:
-            j.path = os.path.join(out_dir, j.filename)
+            j.path = layer_path(out_dir, j.filename)
+
+
+def layer_path(out_dir: str, filename: str) -> str:
+    """Each layer in its own folder, named after the shapefile: <out_dir>/<name>/<name>.shp"""
+    return os.path.join(out_dir, os.path.splitext(filename)[0], filename)
 
 
 # ---------------------------------------------------------------------------
@@ -497,7 +506,9 @@ def query_portal(client: PortalClient, settings: Settings, query: Optional[str] 
     for j in jobs:
         before = old.get(j.key)
         if before and j.status == PENDING and before.filename:
-            j.filename, j.path = before.filename, before.path  # a re-export overwrites the same shapefile
+            j.filename = before.filename  # a re-export overwrites the same shapefile
+            if before.status == DONE:
+                j.path = before.path  # keep where it was exported
             if before.status == DONE:
                 j.status, j.feature_count = DONE, before.feature_count
                 j.message, j.updated_at = before.message, before.updated_at
@@ -548,7 +559,8 @@ def next_layers(jobs: List[Job], force: bool) -> Dict[str, int]:
 
 
 def export_layer(arcpy: Any, job: Job) -> int:
-    """Export one layer to its shapefile; returns the feature count."""
+    """Export one layer to its shapefile, in the layer's own folder; returns the feature count."""
+    os.makedirs(os.path.dirname(job.path), exist_ok=True)
     arcpy.conversion.ExportFeatures(job.layer_url, job.path)
     return int(arcpy.management.GetCount(job.path).getOutput(0))
 

@@ -12,7 +12,7 @@
 1. **Query the portal.** The script searches for the non-Esri Feature Service items and lists each service's layers. It saves one row per layer to a local CSV file, with the item name, item id, URL, owner, created date and last modified date. `--max-items N` limits the query to N items. Two kinds of item are left out:
    - **Owned by Esri:** items whose owner is `esri` or starts with `esri_`, the portal's built-in Esri accounts such as `esri_livingatlas` and `esri_boundaries`.
    - **Served by Esri:** feature layers whose service is at `*.arcgis.com`, `*.arcgisonline.com` or `*.esri.com`, such as Living Atlas layers, even when one of your users owns the item.
-2. **Export from the CSV.** The script goes through the CSV and exports the layers one at a time with `arcpy.conversion.ExportFeatures`, one shapefile per layer, into the CSV's folder. `--sleep SECONDS` pauses between exports to throttle the run.
+2. **Export from the CSV.** The script goes through the CSV and exports the layers one at a time with `arcpy.conversion.ExportFeatures`, one shapefile per layer. Each layer gets its own folder inside the CSV's folder (see [File names](#file-names)). `--sleep SECONDS` pauses between exports to throttle the run.
 3. **Save the status.** After each layer, the script saves the export status (`DONE`, `FAILED`, ...) in the `status` column of the same CSV.
 4. **Next runs.** When the CSV already exists, the script skips step 1. It reads the CSV to find the next layer to export, and skips the layers already exported.
 
@@ -24,7 +24,7 @@ From the ArcGIS Pro Python Command Prompt:
 python export_feature_layers.py --portal-url https://gis.example.com/portal --csv-file D:\exports\layers.csv --token --sleep 2
 ```
 
-The shapefiles are saved in the same folder as the CSV, `D:\exports` here. Without `--csv-file`, the CSV is `feature_layers.csv` in the folder you run the script from, and the shapefiles go there too.
+The shapefiles are saved in the same folder as the CSV, `D:\exports` here, each layer in a folder of its own. Without `--csv-file`, the CSV is `feature_layers.csv` in the folder you run the script from, and the shapefiles go there too.
 
 ### Signing in
 
@@ -108,7 +108,20 @@ How each status is handled on the next run:
 
 ## File names
 
-Each shapefile is named `<item name>_<layer name>.shp`. A service with one layer of the same name as the item is just `<item name>.shp`. Characters other than letters, digits and `_` become `_`. If two layers would get the same name, the later one gets `_2`, `_3` and so on.
+Each layer is exported to its own folder, named after its shapefile:
+
+```
+D:\exports\
+  layers.csv
+  Parcels\
+    Parcels.shp  .shx  .dbf  .prj ...
+  Roads_Rails_Roads\
+    Roads_Rails_Roads.shp ...
+```
+
+Each shapefile is named `<item name>_<layer name>.shp`. A service with one layer of the same name as the item is just `<item name>.shp`. Characters other than letters, digits and `_` become `_`. If two layers would get the same name, the later one gets `_2`, `_3` and so on, so every folder is unique too.
+
+Layers a CSV already marks `DONE` keep the path recorded in it.
 
 ## Shapefile limits to know about
 
