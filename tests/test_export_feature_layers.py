@@ -25,17 +25,27 @@ def make_fake_arcpy(counts, fail=()):
     calls = []
     written = {}
 
-    def export_features(src, out):
-        calls.append(("export", src, out))
-        if src in fail:
-            raise ExecuteError("boom")
-        with open(out, "w") as fh:
-            fh.write("shp")
-        written[out] = counts[src]
+    def exporter(tool):
+        def export(src, out):
+            calls.append(("export", src, out, tool))
+            assert os.path.isdir(os.path.dirname(out)) and out.endswith(".gdb" + os.sep + os.path.basename(out))
+            if src in fail:
+                raise ExecuteError("boom")
+            with open(out, "w") as fh:  # stands in for the feature class
+                fh.write(tool)
+            written[out] = counts[src]
+        return export
+
+    def create_gdb(folder, name):
+        calls.append(("gdb", folder, name))
+        os.mkdir(os.path.join(folder, name))
 
     fake = types.ModuleType("arcpy")
-    fake.conversion = SimpleNamespace(ExportFeatures=export_features)
-    fake.management = SimpleNamespace(GetCount=lambda p: SimpleNamespace(getOutput=lambda i: str(written[p])))
+    fake.conversion = SimpleNamespace(ExportFeatures=exporter("ExportFeatures"), ExportTable=exporter("ExportTable"))
+    fake.management = SimpleNamespace(GetCount=lambda p: SimpleNamespace(getOutput=lambda i: str(written[p])),
+                                      CreateFileGDB=create_gdb)
+    fake.Exists = os.path.exists
+    fake.ValidateTableName = lambda name, ws=None: ("T" + name) if name[:1].isdigit() else name
     fake.env = SimpleNamespace(overwriteOutput=False)
     fake.ExecuteError = ExecuteError
     fake.GetMessages = lambda severity=0: "ERROR 999999: Something unexpected caused the tool to fail."
@@ -101,6 +111,7 @@ COUNTS = {
     SERVER + "/Parcels/FeatureServer/0": 1200,
     SERVER + "/Transport/FeatureServer/0": 50,
     SERVER + "/Transport/FeatureServer/1": 7,
+    SERVER + "/Transport/FeatureServer/5": 3,
     SERVER + "/Parcels2/FeatureServer/3": 3,
 }
 
@@ -136,11 +147,15 @@ class HelperTests(unittest.TestCase):
 class RunTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.out = os.path.join(self.tmp.name, "shp")
+        self.out = os.path.join(self.tmp.name, "out")
         self.csv = os.path.join(self.out, "feature_layers.csv")
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def fc(self, name):
+        """Where a layer named `name` is exported: <out>/<name>/<name>.gdb/<name>"""
+        return os.path.join(self.out, name, name + ".gdb", name)
         sys.modules.pop("arcpy", None)
 
     def main(self, fake, transport, *extra, auth=("--token", "tok")):
@@ -167,6 +182,7 @@ class RunTests(unittest.TestCase):
 
         rows = self.rows()
         self.assertEqual(len(rows), 6, "4 layers + 1 table + 1 unreadable service; group layer and web map left out")
+        self.assertEqual(code, 1)
 
         parcels = rows[("a1", "0")]
         self.assertEqual(parcels["item_name"], "Parcels")
@@ -176,29 +192,36 @@ class RunTests(unittest.TestCase):
         self.assertRegex(parcels["modified"], r"^2024-03-\d\dT")
         self.assertEqual(parcels["status"], "DONE")
         self.assertEqual(parcels["layer_name"], "Parcels")
-        self.assertEqual(parcels["filename"], "Parcels.shp", "single-layer service named after the item")
-        self.assertEqual(parcels["path"], os.path.join(self.out, "Parcels", "Parcels.shp"))
+        self.assertEqual(parcels["filename"], "Parcels.gdb", "single-layer service named after the item")
+        self.assertEqual(parcels["path"], self.fc("Parcels"))
+        self.assertEqual(parcels["layer_type"], "Feature Layer")
         self.assertEqual(parcels["feature_count"], "1200")
         self.assertTrue(os.path.isfile(parcels["path"]))
         self.assertRegex(parcels["progress"], r"^\d+/6$")
 
-        self.assertEqual(rows[("e5", "3")]["filename"], "Parcels_2.shp", "duplicate names get a suffix")
-        self.assertEqual(rows[("e5", "3")]["path"], os.path.join(self.out, "Parcels_2", "Parcels_2.shp"))
+        self.assertEqual(rows[("e5", "3")]["filename"], "Parcels_2.gdb", "duplicate names get a suffix")
+        self.assertEqual(rows[("e5", "3")]["path"], self.fc("Parcels_2"))
         roads_path = rows[("b2", "0")]["path"]
-        self.assertEqual(roads_path, os.path.join(self.out, "Roads_Rails_Roads", "Roads_Rails_Roads.shp"),
+        self.assertEqual(roads_path, self.fc("Roads_Rails_Roads"),
                          "each layer of a service gets its own folder")
         self.assertTrue(os.path.isfile(roads_path))
-        self.assertFalse(os.path.exists(os.path.join(self.out, "Roads_Rails_Rails", "Roads_Rails_Rails.shp")),
-                         "the failed layer left no shapefile")
+        self.assertFalse(os.path.exists(self.fc("Roads_Rails_Rails")), "the failed layer left no feature class")
         self.assertEqual(rows[("e5", "3")]["layer_url"], SERVER + "/Parcels2/FeatureServer/3")
 
         roads = rows[("b2", "0")]
-        self.assertEqual((roads["status"], roads["filename"]), ("DONE", "Roads_Rails_Roads.shp"))
+        self.assertEqual((roads["status"], roads["filename"]), ("DONE", "Roads_Rails_Roads.gdb"))
         rails = rows[("b2", "1")]
         self.assertEqual(rails["status"], "FAILED")
         self.assertIn("999999", rails["message"])
         owners = rows[("b2", "5")]
-        self.assertEqual((owners["status"], owners["filename"]), ("SKIPPED", ""))
+        self.assertEqual((owners["status"], owners["layer_type"], owners["feature_count"]), ("DONE", "Table", "3"),
+                         "tables are exported too")
+        self.assertEqual(owners["path"], self.fc("Roads_Rails_Owners"))
+        tools = {c[1]: c[3] for c in fake.calls if c[0] == "export"}
+        self.assertEqual(tools[SERVER + "/Transport/FeatureServer/5"], "ExportTable")
+        self.assertEqual(tools[SERVER + "/Transport/FeatureServer/0"], "ExportFeatures")
+        gdbs = [c[2] for c in fake.calls if c[0] == "gdb"]
+        self.assertEqual(len(gdbs), len(set(gdbs)), "one geodatabase per layer")
         broken = rows[("d4", "")]
         self.assertEqual(broken["status"], "FAILED")
         self.assertIn("Service not found", broken["message"])
@@ -218,15 +241,16 @@ class RunTests(unittest.TestCase):
         self.assertEqual(self.rows()[("b2", "1")]["status"], "DONE")
         self.assertEqual(code, 1, "the unreadable service still counts as failed")
 
-        os.remove(os.path.join(self.out, "Parcels", "Parcels.shp"))
+        os.remove(self.fc("Parcels"))
         fake3 = make_fake_arcpy(COUNTS)
         self.main(fake3, make_portal(ITEMS, SERVICES))
-        self.assertEqual([c[2] for c in fake3.calls if c[0] == "export"], [os.path.join(self.out, "Parcels", "Parcels.shp")],
-                         "a DONE layer whose shapefile is gone is exported again, to the same file")
+        self.assertEqual([c[2] for c in fake3.calls if c[0] == "export"], [self.fc("Parcels")],
+                         "a DONE layer whose feature class is gone is exported again, to the same geodatabase")
+        self.assertFalse([c for c in fake3.calls if c[0] == "gdb"], "the existing geodatabase is reused")
 
         fake4 = make_fake_arcpy(COUNTS)
         self.main(fake4, make_portal(ITEMS, SERVICES), "--force")
-        self.assertEqual(len([c for c in fake4.calls if c[0] == "export"]), 4)
+        self.assertEqual(len([c for c in fake4.calls if c[0] == "export"]), 5)
 
     def searched(self, portal):
         return any(u.endswith("/sharing/rest/search") for u, _ in portal.seen)
@@ -245,8 +269,8 @@ class RunTests(unittest.TestCase):
     def test_interrupted_run_resumes_from_the_csv_without_searching(self):
         self.main(make_fake_arcpy(COUNTS), make_portal(ITEMS, SERVICES), "--query-only")
         self.set_status(("a1", "0"), "DONE")
-        os.makedirs(os.path.join(self.out, "Parcels"))
-        open(os.path.join(self.out, "Parcels", "Parcels.shp"), "w").close()
+        os.makedirs(os.path.dirname(self.fc("Parcels")))
+        open(self.fc("Parcels"), "w").close()
         self.set_status(("b2", "0"), "EXPORTING")  # the run was killed during this layer
 
         # the portal now has a new layer, which a resume does not look for
@@ -260,7 +284,7 @@ class RunTests(unittest.TestCase):
         self.assertTrue(any("interrupted" in m for m in logs.output))
         exported = [c[1] for c in fake.calls if c[0] == "export"]
         self.assertEqual(exported, [SERVER + "/Transport/FeatureServer/0", SERVER + "/Transport/FeatureServer/1",
-                                    SERVER + "/Parcels2/FeatureServer/3"], "DONE is skipped, the rest run in CSV order")
+                                    SERVER + "/Transport/FeatureServer/5", SERVER + "/Parcels2/FeatureServer/3"], "DONE is skipped, the rest run in CSV order")
         rows = self.rows()
         self.assertEqual(rows[("b2", "0")]["status"], "DONE")
         self.assertNotIn(("f6", "0"), rows)
@@ -294,18 +318,18 @@ class RunTests(unittest.TestCase):
         code = self.main(fake, make_portal(ITEMS, SERVICES), "--query-only", "--owner", "gis", "--query", "tags:x")
         self.assertEqual(code, 1)  # the unreadable service
         self.assertFalse([c for c in fake.calls if c[0] == "export"])
-        self.assertEqual({r["status"] for r in self.rows().values()}, {"PENDING", "SKIPPED", "FAILED"})
+        self.assertEqual({r["status"] for r in self.rows().values()}, {"PENDING", "FAILED"})
 
     def test_csv_file_name_and_path(self):
         custom = os.path.join(self.tmp.name, "lists", "2026", "my_layers.csv")  # folder does not exist yet
         fake = make_fake_arcpy(COUNTS)
         self.main(fake, make_portal(ITEMS[:2], SERVICES), "--csv-file", custom)
         self.assertTrue(os.path.isfile(custom))
-        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(custom), "Parcels", "Parcels.shp")),
-                        "shapefiles go in the CSV's folder")
+        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(custom), "Parcels", "Parcels.gdb", "Parcels")),
+                        "the geodatabases go in the CSV's folder")
         self.assertFalse(os.path.exists(self.csv), "the default CSV is not made")
         with open(custom, newline="", encoding="utf-8-sig") as fh:
-            self.assertEqual({r["status"] for r in csv.DictReader(fh)}, {"DONE", "SKIPPED"})
+            self.assertEqual({r["status"] for r in csv.DictReader(fh)}, {"DONE"})
 
         portal = make_portal(ITEMS[:2], SERVICES)
         fake2 = make_fake_arcpy(COUNTS)
@@ -396,6 +420,34 @@ class RunTests(unittest.TestCase):
         with self.assertRaisesRegex(efl.PortalError, "HTTP"):
             client.generate_token("portaladmin", "secret", 60)
 
+    def test_feature_class_name_the_geodatabase_refuses_is_fixed(self):
+        items = [{"id": "n1", "title": "2024 Floods", "type": "Feature Service", "url": SERVER + "/F/FeatureServer"}]
+        services = {SERVER + "/F/FeatureServer": {"layers": [{"id": 0, "name": "2024 Floods"}]}}
+        fake = make_fake_arcpy({SERVER + "/F/FeatureServer/0": 9})
+        self.assertEqual(self.main(fake, make_portal(items, services)), 0)
+        row = self.rows()[("n1", "0")]
+        self.assertEqual(row["path"], os.path.join(self.out, "2024_Floods", "2024_Floods.gdb", "T2024_Floods"),
+                         "the CSV records the name the geodatabase accepted")
+        fake2 = make_fake_arcpy({SERVER + "/F/FeatureServer/0": 9})
+        self.main(fake2, make_portal(items, services))
+        self.assertFalse([c for c in fake2.calls if c[0] == "export"], "and finds it there on the next run")
+
+    def test_older_shapefile_rows_are_moved_to_geodatabases(self):
+        self.main(make_fake_arcpy(COUNTS), make_portal(ITEMS[:1], SERVICES), "--query-only")
+        with open(self.csv, newline="", encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        rows[0].update(filename="Parcels.shp", path=os.path.join(self.out, "Parcels.shp"))
+        del rows[0]["layer_type"]  # an older CSV had no such column
+        with open(self.csv, "w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        fake = make_fake_arcpy(COUNTS)
+        self.assertEqual(self.main(fake, make_portal(ITEMS[:1], SERVICES)), 0)
+        row = self.rows()[("a1", "0")]
+        self.assertEqual((row["filename"], row["path"]), ("Parcels.gdb", self.fc("Parcels")))
+        self.assertEqual([c[3] for c in fake.calls if c[0] == "export"], ["ExportFeatures"])
+
     def test_max_items_limits_the_query(self):
         portal = make_portal(ITEMS, SERVICES)
         self.main(make_fake_arcpy(COUNTS), portal, "--query-only", "--max-items", "2")
@@ -416,7 +468,7 @@ class RunTests(unittest.TestCase):
         client = efl.PortalClient(PORTAL, "tok", transport=make_portal(ITEMS, SERVICES))
         pauses = []
         efl.run(fake, client, efl.Settings(self.out, self.csv, sleep_seconds=2), sleep=pauses.append)
-        self.assertEqual(pauses, [2, 2, 2], "4 exports -> 3 pauses")
+        self.assertEqual(pauses, [2, 2, 2, 2], "5 exports -> 4 pauses")
 
     def test_bad_token_stops_before_any_work(self):
         fake = make_fake_arcpy(COUNTS)

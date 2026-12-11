@@ -1,5 +1,5 @@
 """
-Export the feature layers of an ArcGIS Enterprise portal to shapefiles.
+Export the feature layers of an ArcGIS Enterprise portal to file geodatabases.
 
 Target: ArcGIS Enterprise 11.2 portals, run from the ArcGIS Pro 3.2 Python
 environment (arcgispro-py3, Python 3.9), which includes arcpy.
@@ -18,10 +18,11 @@ Steps
        - feature layers served by Esri (*.arcgis.com, *.arcgisonline.com,
          *.esri.com), e.g. Living Atlas layers
      --max-items limits how many items are saved.
-  2. Iterate through the CSV and export the feature layers to shapefiles, one
-     layer at a time. Each layer gets its own folder inside the CSV's folder,
-     named after the shapefile: <csv folder>/<name>/<name>.shp. --sleep pauses between exports
-     to throttle the run.
+  2. Iterate through the CSV and export the layers one at a time, each to its
+     own file geodatabase in its own folder inside the CSV's folder:
+     <csv folder>/<name>/<name>.gdb/<name>. Feature layers go through
+     ExportFeatures, tables (no geometry) through ExportTable. --sleep pauses
+     between exports to throttle the run.
   3. After each layer, save its export status in the same CSV, in the status
      column (DONE, FAILED, ...).
   4. Later runs refer to the CSV for the next layer to export and skip the
@@ -55,7 +56,7 @@ CSV_COLUMNS = [
     "progress", "status",
     # step 1: from the portal query
     "item_name", "item_id", "item_url", "owner", "created", "modified",
-    "layer_name", "layer_id", "layer_url",
+    "layer_name", "layer_id", "layer_type", "layer_url",
     # step 2: the export
     "filename", "path", "feature_count", "message", "updated_at",
 ]
@@ -67,7 +68,8 @@ PENDING = "PENDING"        # not exported yet
 EXPORTING = "EXPORTING"    # being exported now (left behind if the run was interrupted)
 DONE = "DONE"              # exported
 FAILED = "FAILED"
-SKIPPED = "SKIPPED"        # cannot be a shapefile (e.g. a table without geometry)
+SKIPPED = "SKIPPED"        # nothing to export (e.g. an item without a service URL)
+TABLE = "Table"
 
 #: Token lifetime assumed when --token-expiry is not given
 DEFAULT_TOKEN_MINUTES = 60
@@ -78,7 +80,7 @@ RENEW_MARGIN_SECONDS = 10 * 60
 
 #: Hosts of Esri's own services; feature layers served from them are left out
 ESRI_HOST_SUFFIXES = ("arcgis.com", "arcgisonline.com", "esri.com")
-#: Longest shapefile base name the script makes (Windows paths stay short)
+#: Longest geodatabase / feature class base name the script makes (Windows paths stay short)
 MAX_NAME = 60
 
 
@@ -111,7 +113,7 @@ def is_esri_service(url: Any) -> bool:
 
 
 def safe_name(text: str, fallback: str = "layer") -> str:
-    """A file-system-safe shapefile base name."""
+    """A file-system-safe base name for the folder, geodatabase and feature class."""
     cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", text or "").strip("_")
     cleaned = re.sub(r"_+", "_", cleaned)
     return cleaned[:MAX_NAME].rstrip("_") or fallback
@@ -235,6 +237,7 @@ class Job:
     modified: str = ""
     layer_id: str = ""
     layer_name: str = ""
+    layer_type: str = ""  # "Feature Layer" or "Table"
     layer_url: str = ""
     status: str = PENDING
     filename: str = ""
@@ -272,7 +275,7 @@ def item_info(item: Dict[str, Any]) -> Dict[str, str]:
 
 
 def layers_of_item(client: PortalClient, item: Dict[str, Any]) -> List[Job]:
-    """One Job per layer of a Feature Service item. Tables become SKIPPED jobs; group layers are left out."""
+    """One Job per layer or table of a Feature Service item; group layers are left out."""
     info = item_info(item)
     url = info["item_url"]
     if not url:
@@ -294,18 +297,18 @@ def layers_of_item(client: PortalClient, item: Dict[str, Any]) -> List[Job]:
             continue  # its sublayers are listed on their own
         lid = str(layer.get("id", ""))
         jobs.append(Job(layer_id=lid, layer_name=layer.get("name") or "layer_" + lid,
+                        layer_type=layer.get("type") or "Feature Layer",
                         layer_url="{}/{}".format(base, lid), **info))
     for table in tables:
         lid = str(table.get("id", ""))
         jobs.append(Job(layer_id=lid, layer_name=table.get("name") or "table_" + lid,
-                        layer_url="{}/{}".format(base, lid), status=SKIPPED,
-                        message="table without geometry; a shapefile needs geometry", **info))
+                        layer_type=TABLE, layer_url="{}/{}".format(base, lid), **info))
     return jobs
 
 
 def assign_filenames(jobs: List[Job], out_dir: str) -> None:
     """
-    Give each job without one a unique shapefile name, <item name>_<layer name>.shp
+    Give each job without one a unique geodatabase name, <item name>_<layer name>.gdb
     (or just the item name), and a path in a folder of its own (layer_path).
     """
     taken = {j.filename.lower() for j in jobs if j.filename}
@@ -320,10 +323,10 @@ def assign_filenames(jobs: List[Job], out_dir: str) -> None:
             base = safe_name(j.item_name)
         else:
             base = safe_name("{}_{}".format(j.item_name, j.layer_name))
-        name, n = base + ".shp", 2
+        name, n = base + GDB, 2
         while name.lower() in taken:
             suffix = "_{}".format(n)
-            name = base[:MAX_NAME - len(suffix)] + suffix + ".shp"
+            name = base[:MAX_NAME - len(suffix)] + suffix + GDB
             n += 1
         taken.add(name.lower())
         j.filename = name
@@ -332,9 +335,21 @@ def assign_filenames(jobs: List[Job], out_dir: str) -> None:
             j.path = layer_path(out_dir, j.filename)
 
 
+GDB = ".gdb"
+
+
 def layer_path(out_dir: str, filename: str) -> str:
-    """Each layer in its own folder, named after the shapefile: <out_dir>/<name>/<name>.shp"""
-    return os.path.join(out_dir, os.path.splitext(filename)[0], filename)
+    """
+    Each layer in its own folder and file geodatabase, all named alike:
+    <out_dir>/<name>/<name>.gdb/<name>. The feature class name may still
+    change at export time if the geodatabase does not accept it.
+    """
+    name = os.path.splitext(filename)[0]
+    return os.path.join(out_dir, name, name + GDB, name)
+
+
+def in_gdb(path: str) -> bool:
+    return os.path.splitext(os.path.dirname(path or ""))[1].lower() == GDB
 
 
 # ---------------------------------------------------------------------------
@@ -390,7 +405,7 @@ class CsvFile:
 
 @dataclass
 class Settings:
-    out_dir: str  # the shapefiles' folder: the CSV's folder
+    out_dir: str  # where the layers' folders go: the CSV's folder
     csv_path: str
     max_items: Optional[int] = None
     sleep_seconds: float = 0.0
@@ -506,7 +521,7 @@ def query_portal(client: PortalClient, settings: Settings, query: Optional[str] 
     for j in jobs:
         before = old.get(j.key)
         if before and j.status == PENDING and before.filename:
-            j.filename = before.filename  # a re-export overwrites the same shapefile
+            j.filename = before.filename  # a re-export overwrites the same geodatabase
             if before.status == DONE:
                 j.path = before.path  # keep where it was exported
             if before.status == DONE:
@@ -526,12 +541,12 @@ def query_portal(client: PortalClient, settings: Settings, query: Optional[str] 
 # Steps 2-4: export from the CSV, saving each status in it
 # ---------------------------------------------------------------------------
 
-def next_layers(jobs: List[Job], force: bool) -> Dict[str, int]:
+def next_layers(jobs: List[Job], force: bool, exists: Callable[[str], bool] = os.path.exists) -> Dict[str, int]:
     """
     Step 4: decide from the CSV statuses which layers to export. Sets those to
     PENDING and returns the statuses as they were found.
-      DONE, shapefile on disk       skipped (exported again only with --force)
-      DONE, shapefile missing       exported again
+      DONE, output exists           skipped (exported again only with --force)
+      DONE, output missing          exported again
       PENDING                       exported
       EXPORTING                     exported again (the run was interrupted during it)
       FAILED                        retried
@@ -551,26 +566,44 @@ def next_layers(jobs: List[Job], force: bool) -> Dict[str, int]:
             j.status, j.message = PENDING, "interrupted during export; exporting again"
         elif j.status == FAILED:
             j.status = PENDING  # the old message stays until the retry replaces it
-        elif j.status == DONE and (force or not os.path.isfile(j.path)):
-            j.status, j.message = PENDING, "" if force else "shapefile missing; exporting again"
+        elif j.status == DONE and (force or not exists(j.path)):
+            j.status, j.message = PENDING, "" if force else "export missing; exporting again"
         elif j.status not in (DONE, PENDING):
             j.status = PENDING  # an unknown status, e.g. edited by hand
     return found
 
 
 def export_layer(arcpy: Any, job: Job) -> int:
-    """Export one layer to its shapefile, in the layer's own folder; returns the feature count."""
-    os.makedirs(os.path.dirname(job.path), exist_ok=True)
-    arcpy.conversion.ExportFeatures(job.layer_url, job.path)
-    return int(arcpy.management.GetCount(job.path).getOutput(0))
+    """
+    Export one layer to its own file geodatabase (created if missing), in its
+    own folder. Updates job.path to the feature class or table written, and
+    returns its row count.
+    """
+    gdb = os.path.dirname(job.path)
+    folder = os.path.dirname(gdb)
+    os.makedirs(folder, exist_ok=True)
+    if not arcpy.Exists(gdb):
+        arcpy.management.CreateFileGDB(folder, os.path.basename(gdb))
+    name = arcpy.ValidateTableName(os.path.basename(job.path), gdb)  # e.g. a name starting with a digit
+    out = os.path.join(gdb, name)
+    if job.layer_type == TABLE:
+        arcpy.conversion.ExportTable(job.layer_url, out)
+    else:
+        arcpy.conversion.ExportFeatures(job.layer_url, out)
+    job.path = out
+    return int(arcpy.management.GetCount(out).getOutput(0))
 
 
 def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], None] = time.sleep,
                     before_export: Callable[[], None] = lambda: None) -> Dict[str, int]:
     """Iterate through the CSV and export its layers one at a time, saving each status in the CSV."""
     jobs = read_csv(settings.csv_path)
-    found = next_layers(jobs, settings.force)
+    found = next_layers(jobs, settings.force, arcpy.Exists)
     todo = [j for j in jobs if j.status == PENDING]
+    for j in todo:  # a row from an older CSV that pointed at a shapefile
+        if not in_gdb(j.path):
+            j.filename = os.path.splitext(j.filename)[0] + GDB
+            j.path = layer_path(settings.out_dir, j.filename)
     log.info("Step 2: %s has %d layer(s) (%s); %d to export", settings.csv_path, len(jobs),
              ", ".join("{} {}".format(n, s) for s, n in sorted(found.items())) or "empty", len(todo))
     if found.get(EXPORTING):
@@ -613,7 +646,7 @@ def run(arcpy: Any, client: PortalClient, settings: Settings, query: Optional[st
         before_export: Callable[[], None] = lambda: None) -> Dict[str, int]:
     os.makedirs(settings.out_dir, exist_ok=True)
     os.makedirs(os.path.dirname(settings.csv_path) or ".", exist_ok=True)
-    log.info("Reference CSV: %s (shapefiles go in %s)", settings.csv_path, settings.out_dir)
+    log.info("Reference CSV: %s (geodatabases go in %s)", settings.csv_path, settings.out_dir)
     try:
         existing = read_csv(settings.csv_path)
     except CsvError as exc:
@@ -660,7 +693,7 @@ def _positive_int(text: str) -> int:
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Export the feature layers of an ArcGIS Enterprise portal to shapefiles.")
+        description="Export the feature layers of an ArcGIS Enterprise portal to file geodatabases.")
     p.add_argument("--portal-url", required=True, help="Portal URL, e.g. https://gis.example.com/portal")
     p.add_argument("--token", nargs="?", const="PROMPT",
                    help="Sign in with a portal token. Use --token alone to be prompted for it (keeps it out of "
@@ -679,7 +712,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--csv-file", "--csv", dest="csv", metavar="PATH",
                    help="Name and path of the reference CSV of layers and statuses, e.g. D:\\work\\layers.csv. "
                         "A name without a folder goes in the current folder. The folder is created if missing. "
-                        "The shapefiles are saved in the same folder. Default: {} in the current folder".format(
+                        "The geodatabases are saved in the same folder. Default: {} in the current folder".format(
                             DEFAULT_CSV))
     p.add_argument("--max-items", type=_positive_int, metavar="N",
                    help="Step 1: save at most N non-Esri feature layer items (default: all)")
@@ -712,7 +745,7 @@ def main(argv: Optional[List[str]] = None, transport: Optional[Transport] = None
     except ImportError:
         log.error("arcpy is not available. Run this with ArcGIS Pro's Python (arcgispro-py3).")
         return 2
-    arcpy.env.overwriteOutput = True  # re-exports replace earlier shapefiles
+    arcpy.env.overwriteOutput = True  # re-exports replace earlier feature classes
 
     portal_url = args.portal_url.rstrip("/")
     client = PortalClient(portal_url, "", args.token_referer, verify_ssl=not args.no_verify_ssl,

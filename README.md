@@ -1,6 +1,6 @@
-# Export portal feature layers to shapefiles
+# Export portal feature layers to file geodatabases
 
-`export_feature_layers.py` exports the non-Esri feature layers of an ArcGIS Enterprise 11.2 portal to shapefiles in a local folder. A CSV file lists the layers and the export status of each one.
+`export_feature_layers.py` exports the non-Esri feature layers of an ArcGIS Enterprise 11.2 portal to file geodatabases in a local folder. A CSV file lists the layers and the export status of each one.
 
 ## Requirements
 
@@ -12,7 +12,7 @@
 1. **Query the portal.** The script searches for the non-Esri Feature Service items and lists each service's layers. It saves one row per layer to a local CSV file, with the item name, item id, URL, owner, created date and last modified date. `--max-items N` limits the query to N items. Two kinds of item are left out:
    - **Owned by Esri:** items whose owner is `esri` or starts with `esri_`, the portal's built-in Esri accounts such as `esri_livingatlas` and `esri_boundaries`.
    - **Served by Esri:** feature layers whose service is at `*.arcgis.com`, `*.arcgisonline.com` or `*.esri.com`, such as Living Atlas layers, even when one of your users owns the item.
-2. **Export from the CSV.** The script goes through the CSV and exports the layers one at a time with `arcpy.conversion.ExportFeatures`, one shapefile per layer. Each layer gets its own folder inside the CSV's folder (see [File names](#file-names)). `--sleep SECONDS` pauses between exports to throttle the run.
+2. **Export from the CSV.** The script goes through the CSV and exports the layers one at a time, each to its own file geodatabase in its own folder inside the CSV's folder (see [File names](#file-names)). Feature layers are exported with `arcpy.conversion.ExportFeatures`, and tables (no geometry) with `arcpy.conversion.ExportTable`. `--sleep SECONDS` pauses between exports to throttle the run.
 3. **Save the status.** After each layer, the script saves the export status (`DONE`, `FAILED`, ...) in the `status` column of the same CSV.
 4. **Next runs.** When the CSV already exists, the script skips step 1. It reads the CSV to find the next layer to export, and skips the layers already exported.
 
@@ -24,7 +24,7 @@ From the ArcGIS Pro Python Command Prompt:
 python export_feature_layers.py --portal-url https://gis.example.com/portal --csv-file D:\exports\layers.csv --token --sleep 2
 ```
 
-The shapefiles are saved in the same folder as the CSV, `D:\exports` here, each layer in a folder of its own. Without `--csv-file`, the CSV is `feature_layers.csv` in the folder you run the script from, and the shapefiles go there too.
+The geodatabases are saved in the same folder as the CSV, `D:\exports` here, each layer in a folder of its own. Without `--csv-file`, the CSV is `feature_layers.csv` in the folder you run the script from, and the geodatabases go there too.
 
 ### Signing in
 
@@ -58,7 +58,7 @@ python export_feature_layers.py --portal-url https://gis.example.com/portal --cs
 | `--token-minutes MIN` | `120` | With `--username`: how long each generated token lasts |
 | `--token-referer` | the portal URL | Referer the token was (or is) generated for |
 | `--token-expiry` | 60 minutes from now (`PORTAL_TOKEN_EXPIRY`) | Epoch seconds or milliseconds, or `+MIN` |
-| `--csv-file PATH` (or `--csv`) | `feature_layers.csv` in the current folder | Name and path of the reference CSV of layers and statuses, e.g. `D:\exports\layers.csv`. The shapefiles are saved in the same folder. A missing folder is created. Use the same path on every run so the script can carry on from it. |
+| `--csv-file PATH` (or `--csv`) | `feature_layers.csv` in the current folder | Name and path of the reference CSV of layers and statuses, e.g. `D:\exports\layers.csv`. The geodatabases are saved in the same folder. A missing folder is created. Use the same path on every run so the script can carry on from it. |
 | `--max-items N` | all | Step 1: save at most N non-Esri items |
 | `--owner USER` | | Step 1: only items owned by this user |
 | `--query TERMS` | | Step 1: extra portal search terms, e.g. `tags:"parcels"` |
@@ -85,8 +85,10 @@ There is one row per layer. An item with several layers has several rows, and ea
 | `owner` | step 1 | The item's owner |
 | `created`, `modified` | step 1 | The item's created and last modified dates (local time) |
 | `layer_name`, `layer_id`, `layer_url` | step 1 | The layer within the service |
-| `filename`, `path` | step 1 | The shapefile's name and full path |
-| `feature_count` | step 2 | Features in the exported shapefile |
+| `layer_type` | step 1 | `Feature Layer` or `Table` |
+| `filename` | step 1 | The file geodatabase's name, e.g. `Parcels.gdb` |
+| `path` | steps 1–2 | Full path of the feature class or table in it, e.g. `D:\exports\Parcels\Parcels.gdb\Parcels` |
+| `feature_count` | step 2 | Rows in the exported feature class or table |
 | `message` | step 2 | The error for a `FAILED` row, or the reason for a `SKIPPED` row |
 | `updated_at` | step 2 | When the status last changed |
 
@@ -94,45 +96,39 @@ How each status is handled on the next run:
 
 | Status | Next run |
 |---|---|
-| `DONE`, shapefile on disk | skipped |
-| `DONE`, shapefile missing | exported again |
+| `DONE`, feature class or table exists | skipped |
+| `DONE`, feature class or table missing | exported again |
 | `PENDING` | exported |
 | `EXPORTING` (the run was interrupted during this layer) | exported again |
 | `FAILED` | retried |
 | `SKIPPED` | left alone |
 
-- **`SKIPPED`:** a non-spatial table, since a shapefile needs geometry. Group layers aren't listed; their sublayers are.
+- **`SKIPPED`:** an item with no service URL. Group layers aren't listed; their sublayers are.
+- **CSVs from the shapefile version:** rows not yet exported are moved to geodatabases automatically. Layers already `DONE` stay as the shapefiles they were. Tables that version marked `SKIPPED` are picked up by one run with `--refresh`.
 - **Redo a layer:** set its status to `PENDING` in the CSV.
 - **Services that couldn't be listed:** if a service's layers couldn't be listed in step 1, its row has no layer URL. Only `--refresh` can retry it.
 - **Locked file:** on Windows, if the CSV is open in Excel when the script saves, the statuses go to `feature_layers.csv.tmp` until you close Excel.
 
 ## File names
 
-Each layer is exported to its own folder, named after its shapefile:
+Each layer is exported to its own folder and file geodatabase, with the folder, geodatabase and feature class all named alike:
 
 ```
 D:\exports\
   layers.csv
   Parcels\
-    Parcels.shp  .shx  .dbf  .prj ...
+    Parcels.gdb\        feature class Parcels
   Roads_Rails_Roads\
-    Roads_Rails_Roads.shp ...
+    Roads_Rails_Roads.gdb\   feature class Roads_Rails_Roads
+  Roads_Rails_Owners\
+    Roads_Rails_Owners.gdb\  table Roads_Rails_Owners
 ```
 
-Each shapefile is named `<item name>_<layer name>.shp`. A service with one layer of the same name as the item is just `<item name>.shp`. Characters other than letters, digits and `_` become `_`. If two layers would get the same name, the later one gets `_2`, `_3` and so on, so every folder is unique too.
+The name is `<item name>_<layer name>`. A service with one layer of the same name as the item is just `<item name>`. Characters other than letters, digits and `_` become `_`. If two layers would get the same name, the later one gets `_2`, `_3` and so on, so every folder is unique too.
+
+A feature class name that the geodatabase doesn't accept, such as one starting with a digit, is fixed with `arcpy.ValidateTableName` (`2024_Floods` becomes `T2024_Floods`). The CSV's `path` records the name actually used.
 
 Layers a CSV already marks `DONE` keep the path recorded in it.
-
-## Shapefile limits to know about
-
-- Field names are cut to 10 characters.
-- Text fields hold up to 254 characters.
-- Each file is limited to 2 GB.
-- Null values are lost in numeric and date fields.
-- Dates have no time part.
-- Attachments, domains and subtypes are not exported.
-
-A layer too big for a shapefile ends as `FAILED` with arcpy's message.
 
 ## Tests
 
