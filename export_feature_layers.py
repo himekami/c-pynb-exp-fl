@@ -500,6 +500,8 @@ def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], Non
 def run(arcpy: Any, client: PortalClient, settings: Settings, query: Optional[str] = None,
         owner: Optional[str] = None, sleep: Callable[[float], None] = time.sleep) -> Dict[str, int]:
     os.makedirs(settings.out_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(settings.csv_path) or ".", exist_ok=True)
+    log.info("Reference CSV: %s", settings.csv_path)
     try:
         existing = read_csv(settings.csv_path)
     except CsvError as exc:
@@ -557,7 +559,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="Token expiry: epoch seconds or milliseconds (as generateToken returns), or '+MIN' "
                         "minutes from now. Default: +{} (PORTAL_TOKEN_EXPIRY env var if set)".format(
                             DEFAULT_TOKEN_MINUTES))
-    p.add_argument("--csv", help="The CSV of layers and statuses (default: {} in --out-dir)".format(DEFAULT_CSV))
+    p.add_argument("--csv-file", "--csv", dest="csv", metavar="PATH",
+                   help="Name and path of the reference CSV of layers and statuses, e.g. D:\\work\\layers.csv. "
+                        "A name without a folder goes in the current folder. The folder is created if missing. "
+                        "Default: {} in --out-dir".format(DEFAULT_CSV))
     p.add_argument("--max-items", type=_positive_int, metavar="N",
                    help="Step 1: query at most N feature layer items (default: all)")
     p.add_argument("--owner", help="Step 1: only items owned by this user")

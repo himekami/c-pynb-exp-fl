@@ -41,7 +41,7 @@ python export_feature_layers.py --portal-url https://gis.example.com/portal --ou
 | `--token [TOKEN]` | `PORTAL_TOKEN`, else a prompt | Portal token |
 | `--token-referer` | the portal URL | Referer the token was generated for. Set it if the token was generated for a specific referer. |
 | `--token-expiry` | 60 minutes from now (`PORTAL_TOKEN_EXPIRY`) | Epoch seconds or milliseconds, or `+MIN` |
-| `--csv FILE` | `feature_layers.csv` in `--out-dir` | The CSV of layers and statuses |
+| `--csv-file PATH` (or `--csv`) | `feature_layers.csv` in `--out-dir` | Name and path of the reference CSV of layers and statuses, e.g. `D:\work\layers.csv`. A name without a folder goes in the current folder; a missing folder is created. Use the same path on every run so the script can carry on from it. |
 | `--max-items N` | all | Step 1: query at most N items |
 | `--owner USER` | | Step 1: only items owned by this user |
 | `--query TERMS` | | Step 1: extra portal search terms, e.g. `tags:"parcels"` |

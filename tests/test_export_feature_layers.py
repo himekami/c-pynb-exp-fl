@@ -275,6 +275,22 @@ class RunTests(unittest.TestCase):
         self.assertFalse([c for c in fake.calls if c[0] == "export"])
         self.assertEqual({r["status"] for r in self.rows().values()}, {"PENDING", "SKIPPED", "FAILED"})
 
+    def test_csv_file_name_and_path(self):
+        custom = os.path.join(self.tmp.name, "lists", "2026", "my_layers.csv")  # folder does not exist yet
+        fake = make_fake_arcpy(COUNTS)
+        self.main(fake, make_portal(ITEMS[:2], SERVICES), "--csv-file", custom)
+        self.assertTrue(os.path.isfile(custom))
+        self.assertFalse(os.path.exists(self.csv), "the default CSV is not made")
+        with open(custom, newline="", encoding="utf-8-sig") as fh:
+            self.assertEqual({r["status"] for r in csv.DictReader(fh)}, {"DONE", "SKIPPED"})
+
+        portal = make_portal(ITEMS[:2], SERVICES)
+        fake2 = make_fake_arcpy(COUNTS)
+        self.assertEqual(self.main(fake2, portal, "--csv", custom), 0, "--csv still works")
+        self.assertFalse([c for c in fake2.calls if c[0] == "export"], "the same CSV is used to skip done layers")
+        self.assertEqual(efl.parse_args(["--portal-url", PORTAL, "--out-dir", "x", "--csv-file", "a.csv"]).csv,
+                         "a.csv")
+
     def test_max_items_limits_the_query(self):
         portal = make_portal(ITEMS, SERVICES)
         self.main(make_fake_arcpy(COUNTS), portal, "--query-only", "--max-items", "2")
