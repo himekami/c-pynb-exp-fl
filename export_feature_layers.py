@@ -2,16 +2,25 @@
 Export the feature layers of an ArcGIS Enterprise portal to shapefiles.
 
 Target: ArcGIS Enterprise 11.2 portals, run from the ArcGIS Pro 3.2 Python
-environment (arcgispro-py3, Python 3.9), which includes arcpy. Signs in with a
-portal token (--token, or the PORTAL_TOKEN env var).
+environment (arcgispro-py3, Python 3.9), which includes arcpy.
+
+Sign-in, either:
+  - a portal token: --token, or the PORTAL_TOKEN env var
+  - a portal administrator account such as portaladmin: --username with
+    --password (or PORTAL_PASSWORD, or a prompt). The script gets a token
+    from the portal's generateToken and renews it before it expires.
 
 Steps
-  1. Query the portal for all feature layers (Feature Service items) and save
-     them to a local CSV file: item name, item id, URL, owner, created date
-     and last modified date, one row per layer. --max-items limits how many
-     items the query returns.
+  1. Query the portal for the non-Esri feature layers (Feature Service items)
+     and save them to a local CSV file: item name, item id, URL, owner,
+     created date and last modified date, one row per layer. Left out:
+       - items owned by Esri accounts (owner "esri" or "esri_...")
+       - feature layers served by Esri (*.arcgis.com, *.arcgisonline.com,
+         *.esri.com), e.g. Living Atlas layers
+     --max-items limits how many items are saved.
   2. Iterate through the CSV and export the feature layers to shapefiles, one
-     layer at a time. --sleep pauses between exports to throttle the run.
+     layer at a time, into the CSV's folder. --sleep pauses between exports
+     to throttle the run.
   3. After each layer, save its export status in the same CSV, in the status
      column (DONE, FAILED, ...).
   4. Later runs refer to the CSV for the next layer to export and skip the
@@ -61,6 +70,13 @@ SKIPPED = "SKIPPED"        # cannot be a shapefile (e.g. a table without geometr
 
 #: Token lifetime assumed when --token-expiry is not given
 DEFAULT_TOKEN_MINUTES = 60
+#: Lifetime asked for when generating a token from a username and password
+DEFAULT_GENERATED_TOKEN_MINUTES = 120
+#: A generated token is renewed when it has less than this many seconds left
+RENEW_MARGIN_SECONDS = 10 * 60
+
+#: Hosts of Esri's own services; feature layers served from them are left out
+ESRI_HOST_SUFFIXES = ("arcgis.com", "arcgisonline.com", "esri.com")
 #: Longest shapefile base name the script makes (Windows paths stay short)
 MAX_NAME = 60
 
@@ -79,6 +95,18 @@ def portal_time(ms: Any) -> str:
         return _dt.datetime.fromtimestamp(int(ms) / 1000.0).isoformat(timespec="seconds")
     except (TypeError, ValueError, OverflowError, OSError):
         return ""
+
+
+def is_esri_owner(owner: Any) -> bool:
+    """Esri's built-in accounts: "esri" and "esri_..." (esri_livingatlas, esri_boundaries, esri_nav, ...)."""
+    name = str(owner or "").strip().lower()
+    return name == "esri" or name.startswith("esri_")
+
+
+def is_esri_service(url: Any) -> bool:
+    """A service hosted by Esri, e.g. services.arcgis.com or services.arcgisonline.com."""
+    host = (urllib.parse.urlsplit(str(url or "").strip()).hostname or "").lower()
+    return any(host == suffix or host.endswith("." + suffix) for suffix in ESRI_HOST_SUFFIXES)
 
 
 def safe_name(text: str, fallback: str = "layer") -> str:
@@ -139,15 +167,30 @@ class PortalClient:
         with urllib.request.urlopen(req, timeout=self.timeout, context=self._context) as resp:  # noqa: S310
             return json.loads(resp.read().decode("utf-8"))
 
-    def get_json(self, url: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        fields = dict(params or {}, f="json", token=self.token)
-        payload = self._transport(url, fields)
+    @staticmethod
+    def _check(payload: Any) -> Dict[str, Any]:
         if isinstance(payload, dict) and "error" in payload:
             err = payload["error"] or {}
             details = "; ".join(str(d) for d in err.get("details") or [] if d)
             raise PortalError("{} (code {}){}".format(err.get("message", "error"), err.get("code", "?"),
                                                       ": " + details if details else ""))
         return payload
+
+    def get_json(self, url: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self._check(self._transport(url, dict(params or {}, f="json", token=self.token)))
+
+    def generate_token(self, username: str, password: str, minutes: int) -> Tuple[str, float]:
+        """A token for the account from the portal's generateToken; returns (token, expiry in epoch seconds)."""
+        if not self.portal_url.lower().startswith("https://"):
+            raise PortalError("refusing to send the password over plain HTTP; use the https:// portal URL")
+        payload = self._check(self._transport(self.portal_url + "/sharing/rest/generateToken", {
+            "username": username, "password": password, "client": "referer", "referer": self.referer,
+            "expiration": int(minutes), "f": "json"}))
+        token = payload.get("token")
+        if not token:
+            raise PortalError("generateToken returned no token")
+        expires = payload.get("expires")
+        return token, (int(expires) / 1000.0 if expires else time.time() + minutes * 60)
 
     def whoami(self) -> str:
         """The signed-in username; fails when the token is not valid for this portal."""
@@ -157,25 +200,20 @@ class PortalClient:
         return info["username"]
 
     def search_feature_services(self, extra_query: Optional[str] = None, owner: Optional[str] = None,
-                                max_items: Optional[int] = None, page_size: int = 100) -> Iterator[Dict[str, Any]]:
-        """Feature Service items, sorted by title; at most max_items of them when it is set."""
+                                page_size: int = 100) -> Iterator[Dict[str, Any]]:
+        """All Feature Service items the signed-in user can see, sorted by title."""
         q = 'type:"Feature Service"'
         if owner:
             q += ' AND owner:"{}"'.format(owner)
         if extra_query:
             q += " AND ({})".format(extra_query)
-        start, count = 1, 0
+        start = 1
         while True:
-            num = page_size if not max_items else max(1, min(page_size, max_items - count))
             res = self.get_json(self.portal_url + "/sharing/rest/search", {
-                "q": q, "num": num, "start": start, "sortField": "title", "sortOrder": "asc"})
+                "q": q, "num": page_size, "start": start, "sortField": "title", "sortOrder": "asc"})
             for item in res.get("results") or []:
-                if item.get("type") != "Feature Service":  # search on type is not exact
-                    continue
-                yield item
-                count += 1
-                if max_items and count >= max_items:
-                    return
+                if item.get("type") == "Feature Service":  # search on type is not exact
+                    yield item
             nxt = res.get("nextStart", -1)
             if not nxt or nxt <= start:
                 return
@@ -343,7 +381,7 @@ class CsvFile:
 
 @dataclass
 class Settings:
-    out_dir: str
+    out_dir: str  # the shapefiles' folder: the CSV's folder
     csv_path: str
     max_items: Optional[int] = None
     sleep_seconds: float = 0.0
@@ -352,12 +390,59 @@ class Settings:
     refresh: bool = False
 
 
-def sign_in(arcpy: Any, portal_url: str, token: str, referer: Optional[str], expiry: Optional[str]) -> None:
-    """Sign arcpy in with the token, so ExportFeatures can read secured layers."""
-    expires = token_expiry_seconds(expiry)
-    log.info("Signing arcpy in to %s with the token (referer %s, expires %s)", portal_url, referer or portal_url,
-             _dt.datetime.fromtimestamp(expires).isoformat(timespec="minutes"))
-    arcpy.SignInToPortal(portal_url, token=token, token_referer=referer or portal_url, token_expiry=expires)
+class Session:
+    """
+    The sign-in shared by the REST client and arcpy. Signed in with a username
+    and password, it renews the token before it expires (keep_fresh).
+    """
+
+    def __init__(self, arcpy: Any, client: PortalClient, clock: Callable[[], float] = time.time) -> None:
+        self.arcpy = arcpy
+        self.client = client
+        self.clock = clock
+        self.expires = 0.0
+        self._username: Optional[str] = None
+        self._password: Optional[str] = None
+        self._minutes = DEFAULT_GENERATED_TOKEN_MINUTES
+
+    def with_token(self, token: str, expiry: Optional[str]) -> str:
+        self.client.token = token
+        self.expires = token_expiry_seconds(expiry, self.clock())
+        user = self.client.whoami()
+        self._sign_in_arcpy()
+        return user
+
+    def with_password(self, username: str, password: str, minutes: int = DEFAULT_GENERATED_TOKEN_MINUTES) -> str:
+        self._username, self._password, self._minutes = username, password, minutes
+        self._generate()
+        user = self.client.whoami()
+        self._sign_in_arcpy()
+        return user
+
+    def _generate(self) -> None:
+        self.client.token, self.expires = self.client.generate_token(self._username or "", self._password or "",
+                                                                     self._minutes)
+        log.info("Got a token for %s, valid until %s", self._username,
+                 _dt.datetime.fromtimestamp(self.expires).isoformat(timespec="minutes"))
+
+    def _sign_in_arcpy(self) -> None:
+        """Sign arcpy in with the token, so ExportFeatures can read secured layers."""
+        log.info("Signing arcpy in to %s with the token (referer %s)", self.client.portal_url, self.client.referer)
+        self.arcpy.SignInToPortal(self.client.portal_url, token=self.client.token,
+                                  token_referer=self.client.referer, token_expiry=int(self.expires))
+
+    def keep_fresh(self) -> None:
+        """Before each export: renew a generated token that is about to expire."""
+        left = self.expires - self.clock()
+        if self._username and left < RENEW_MARGIN_SECONDS:
+            log.info("The token expires in %d min; renewing it", max(0, int(left // 60)))
+            try:
+                self._generate()
+                self._sign_in_arcpy()
+            except Exception as exc:
+                raise PortalError("renewing the token failed: {}".format(arcpy_error(self.arcpy, exc)))
+        elif not self._username and left < 0:
+            log.warning("The token has expired; exports may fail. Run again with a new token.")
 
 
 def arcpy_error(arcpy: Any, exc: Exception) -> str:
@@ -387,8 +472,18 @@ def query_portal(client: PortalClient, settings: Settings, query: Optional[str] 
     log.info("Step 1: querying %s for feature layers%s", client.portal_url,
              " (at most {} items)".format(settings.max_items) if settings.max_items else "")
     jobs: List[Job] = []
-    items = 0
-    for item in client.search_feature_services(query, owner, settings.max_items):
+    items = esri_owned = esri_served = 0
+    for item in client.search_feature_services(query, owner):
+        if is_esri_owner(item.get("owner")):
+            esri_owned += 1
+            log.debug("Left out (Esri owner %s): %s", item.get("owner"), item.get("title"))
+            continue
+        if is_esri_service(item.get("url")):
+            esri_served += 1
+            log.debug("Left out (served by Esri): %s %s", item.get("title"), item.get("url"))
+            continue
+        if settings.max_items and items >= settings.max_items:
+            break
         items += 1
         try:
             found = layers_of_item(client, item)
@@ -411,6 +506,8 @@ def query_portal(client: PortalClient, settings: Settings, query: Optional[str] 
         j.progress = "{}/{}".format(n, len(jobs))
     CsvFile(settings.csv_path).save(jobs)
     log.info("Step 1: %d layer(s) in %d item(s) saved to %s", len(jobs), items, settings.csv_path)
+    if esri_owned or esri_served:
+        log.info("Left out: %d item(s) owned by Esri accounts, %d served by Esri", esri_owned, esri_served)
     return jobs
 
 
@@ -456,7 +553,8 @@ def export_layer(arcpy: Any, job: Job) -> int:
     return int(arcpy.management.GetCount(job.path).getOutput(0))
 
 
-def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], None] = time.sleep) -> Dict[str, int]:
+def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], None] = time.sleep,
+                    before_export: Callable[[], None] = lambda: None) -> Dict[str, int]:
     """Iterate through the CSV and export its layers one at a time, saving each status in the CSV."""
     jobs = read_csv(settings.csv_path)
     found = next_layers(jobs, settings.force)
@@ -479,6 +577,7 @@ def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], Non
         if n > 1 and settings.sleep_seconds > 0:  # throttle: pause between exports, not before the first
             log.info("Sleeping %g s before the next export", settings.sleep_seconds)
             sleep(settings.sleep_seconds)
+        before_export()  # e.g. renew the token
         log.info("[%d/%d] %s / %s -> %s", n, len(todo), j.item_name, j.layer_name, j.filename)
         j.status, j.message, j.updated_at = EXPORTING, "", now_text()
         out.save(jobs)  # step 3: the status is in the CSV while the export runs
@@ -498,10 +597,11 @@ def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], Non
 
 
 def run(arcpy: Any, client: PortalClient, settings: Settings, query: Optional[str] = None,
-        owner: Optional[str] = None, sleep: Callable[[float], None] = time.sleep) -> Dict[str, int]:
+        owner: Optional[str] = None, sleep: Callable[[float], None] = time.sleep,
+        before_export: Callable[[], None] = lambda: None) -> Dict[str, int]:
     os.makedirs(settings.out_dir, exist_ok=True)
     os.makedirs(os.path.dirname(settings.csv_path) or ".", exist_ok=True)
-    log.info("Reference CSV: %s", settings.csv_path)
+    log.info("Reference CSV: %s (shapefiles go in %s)", settings.csv_path, settings.out_dir)
     try:
         existing = read_csv(settings.csv_path)
     except CsvError as exc:
@@ -519,7 +619,7 @@ def run(arcpy: Any, client: PortalClient, settings: Settings, query: Optional[st
     if settings.query_only:
         log.info("--query-only: nothing exported")
         return totals_of(read_csv(settings.csv_path))
-    return export_from_csv(arcpy, settings, sleep)
+    return export_from_csv(arcpy, settings, sleep, before_export)
 
 
 # ---------------------------------------------------------------------------
@@ -550,11 +650,16 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Export the feature layers of an ArcGIS Enterprise portal to shapefiles.")
     p.add_argument("--portal-url", required=True, help="Portal URL, e.g. https://gis.example.com/portal")
-    p.add_argument("--out-dir", required=True, help="Folder for the shapefiles (created if missing)")
     p.add_argument("--token", nargs="?", const="PROMPT",
-                   help="Portal token. Use --token alone to be prompted for it (keeps it out of the shell "
-                        "history). Default: the PORTAL_TOKEN env var, else a prompt.")
-    p.add_argument("--token-referer", help="Referer the token was generated for (default: the portal URL)")
+                   help="Sign in with a portal token. Use --token alone to be prompted for it (keeps it out of "
+                        "the shell history). Default: the PORTAL_TOKEN env var, else a prompt.")
+    p.add_argument("--username",
+                   help="Sign in with this account instead of a token, e.g. portaladmin (built-in portal "
+                        "accounts only, not SAML or IWA). The script gets a token and renews it as needed.")
+    p.add_argument("--password", help="Password for --username (default: the PORTAL_PASSWORD env var, else a prompt)")
+    p.add_argument("--token-minutes", type=_positive_int, default=DEFAULT_GENERATED_TOKEN_MINUTES, metavar="MIN",
+                   help="With --username: lifetime of each generated token (default: %(default)s)")
+    p.add_argument("--token-referer", help="Referer the token was (or is) generated for (default: the portal URL)")
     p.add_argument("--token-expiry",
                    help="Token expiry: epoch seconds or milliseconds (as generateToken returns), or '+MIN' "
                         "minutes from now. Default: +{} (PORTAL_TOKEN_EXPIRY env var if set)".format(
@@ -562,9 +667,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--csv-file", "--csv", dest="csv", metavar="PATH",
                    help="Name and path of the reference CSV of layers and statuses, e.g. D:\\work\\layers.csv. "
                         "A name without a folder goes in the current folder. The folder is created if missing. "
-                        "Default: {} in --out-dir".format(DEFAULT_CSV))
+                        "The shapefiles are saved in the same folder. Default: {} in the current folder".format(
+                            DEFAULT_CSV))
     p.add_argument("--max-items", type=_positive_int, metavar="N",
-                   help="Step 1: query at most N feature layer items (default: all)")
+                   help="Step 1: save at most N non-Esri feature layer items (default: all)")
     p.add_argument("--owner", help="Step 1: only items owned by this user")
     p.add_argument("--query", help='Step 1: extra portal search terms, e.g. \'tags:"parcels"\'')
     p.add_argument("--sleep", type=_non_negative_seconds, default=0.0, metavar="SECONDS",
@@ -577,7 +683,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-verify-ssl", action="store_true",
                    help="Do not verify the portal's HTTPS certificate (self-signed certificates only)")
     p.add_argument("-v", "--verbose", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.username and args.token:
+        p.error("use either --token or --username, not both")
+    if args.password and not args.username:
+        p.error("--password needs --username")
+    return args
 
 
 def main(argv: Optional[List[str]] = None, transport: Optional[Transport] = None) -> int:
@@ -591,36 +702,39 @@ def main(argv: Optional[List[str]] = None, transport: Optional[Transport] = None
         return 2
     arcpy.env.overwriteOutput = True  # re-exports replace earlier shapefiles
 
-    token = args.token or os.environ.get("PORTAL_TOKEN") or "PROMPT"
-    if token == "PROMPT":
-        token = getpass.getpass("Portal token for {}: ".format(args.portal_url))
-    token = token.strip()
-    if not token:
-        log.error("No token given. Use --token, or set PORTAL_TOKEN.")
-        return 3
-
     portal_url = args.portal_url.rstrip("/")
-    client = PortalClient(portal_url, token, args.token_referer, verify_ssl=not args.no_verify_ssl,
+    client = PortalClient(portal_url, "", args.token_referer, verify_ssl=not args.no_verify_ssl,
                           transport=transport)
+    session = Session(arcpy, client)
     try:
-        log.info("Signed in to %s as %s", portal_url, client.whoami())
-        sign_in(arcpy, portal_url, token, args.token_referer,
-                args.token_expiry or os.environ.get("PORTAL_TOKEN_EXPIRY"))
+        if args.username:
+            password = args.password or os.environ.get("PORTAL_PASSWORD") or getpass.getpass(
+                "Password for {} on {}: ".format(args.username, portal_url))
+            user = session.with_password(args.username, password, args.token_minutes)
+        else:
+            token = args.token or os.environ.get("PORTAL_TOKEN") or "PROMPT"
+            if token == "PROMPT":
+                token = getpass.getpass("Portal token for {}: ".format(portal_url))
+            if not token.strip():
+                log.error("No token given. Use --token (or PORTAL_TOKEN), or --username.")
+                return 3
+            user = session.with_token(token.strip(), args.token_expiry or os.environ.get("PORTAL_TOKEN_EXPIRY"))
+        log.info("Signed in to %s as %s", portal_url, user)
     except Exception as exc:
         log.error("Sign-in failed: %s", arcpy_error(arcpy, exc))
         return 3
 
-    out_dir = os.path.abspath(args.out_dir)
+    csv_path = os.path.abspath(args.csv or DEFAULT_CSV)
     settings = Settings(
-        out_dir=out_dir,
-        csv_path=os.path.abspath(args.csv or os.path.join(out_dir, DEFAULT_CSV)),
+        out_dir=os.path.dirname(csv_path),
+        csv_path=csv_path,
         max_items=args.max_items, sleep_seconds=args.sleep, force=args.force,
         query_only=args.query_only, refresh=args.refresh,
     )
     try:
-        totals = run(arcpy, client, settings, args.query, args.owner)
+        totals = run(arcpy, client, settings, args.query, args.owner, before_export=session.keep_fresh)
     except PortalError as exc:
-        log.error("Portal query failed: %s", exc)
+        log.error("Portal request failed: %s. Run again to carry on from the CSV.", exc)
         return 4
     except CsvError as exc:
         log.error("%s. Fix or move the file, or pass --refresh to rebuild it from the portal.", exc)

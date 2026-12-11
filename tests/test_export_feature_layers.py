@@ -44,13 +44,25 @@ def make_fake_arcpy(counts, fail=()):
     return fake
 
 
-def make_portal(items, services, page_size=2, bad_token=False):
+def make_portal(items, services, page_size=2, bad_token=False, password="secret", token_life=7200):
     """A fake REST transport. `services` maps a service/layer URL to its JSON."""
     seen = []
+    valid = {"tok"}
+    clock = [1_800_000_000.0]  # the fake portal's "now", in epoch seconds
 
     def transport(url, fields):
         seen.append((url, dict(fields)))
-        assert fields["f"] == "json" and fields["token"] == "tok"
+        assert fields["f"] == "json"
+        if url == PORTAL + "/sharing/rest/generateToken":
+            assert fields["client"] == "referer" and fields["referer"] == PORTAL
+            if fields["password"] != password:
+                return {"error": {"code": 400, "message": "Unable to generate token.",
+                                  "details": ["Invalid username or password."]}}
+            token = "gen{}".format(len(valid))
+            valid.add(token)
+            return {"token": token, "expires": int((clock[0] + token_life) * 1000), "ssl": True}
+        assert "password" not in fields, "the password only goes to generateToken"
+        assert fields["token"] in valid, fields["token"]
         if bad_token:
             return {"error": {"code": 498, "message": "Invalid token.", "details": []}}
         if url == PORTAL + "/sharing/rest/community/self":
@@ -65,6 +77,7 @@ def make_portal(items, services, page_size=2, bad_token=False):
         return {"error": {"code": 404, "message": "Service not found"}}
 
     transport.seen = seen
+    transport.clock = clock
     return transport
 
 
@@ -112,7 +125,7 @@ class HelperTests(unittest.TestCase):
             client.whoami()
 
     def test_sleep_option_parsing(self):
-        base = ["--portal-url", PORTAL, "--out-dir", "x"]
+        base = ["--portal-url", PORTAL]
         self.assertEqual(efl.parse_args(base).sleep, 0.0)
         self.assertEqual(efl.parse_args(base + ["--sleep", "1.5"]).sleep, 1.5)
         for bad in ("-1", "abc", "nan"):
@@ -130,9 +143,9 @@ class RunTests(unittest.TestCase):
         self.tmp.cleanup()
         sys.modules.pop("arcpy", None)
 
-    def main(self, fake, transport, *extra):
+    def main(self, fake, transport, *extra, auth=("--token", "tok")):
         sys.modules["arcpy"] = fake
-        return efl.main(["--portal-url", PORTAL + "/", "--out-dir", self.out, "--token", "tok"] + list(extra),
+        return efl.main(["--portal-url", PORTAL + "/", "--csv-file", self.csv] + list(auth) + list(extra),
                         transport=transport)
 
     def rows(self):
@@ -280,6 +293,8 @@ class RunTests(unittest.TestCase):
         fake = make_fake_arcpy(COUNTS)
         self.main(fake, make_portal(ITEMS[:2], SERVICES), "--csv-file", custom)
         self.assertTrue(os.path.isfile(custom))
+        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(custom), "Parcels.shp")),
+                        "shapefiles go in the CSV's folder")
         self.assertFalse(os.path.exists(self.csv), "the default CSV is not made")
         with open(custom, newline="", encoding="utf-8-sig") as fh:
             self.assertEqual({r["status"] for r in csv.DictReader(fh)}, {"DONE", "SKIPPED"})
@@ -288,18 +303,98 @@ class RunTests(unittest.TestCase):
         fake2 = make_fake_arcpy(COUNTS)
         self.assertEqual(self.main(fake2, portal, "--csv", custom), 0, "--csv still works")
         self.assertFalse([c for c in fake2.calls if c[0] == "export"], "the same CSV is used to skip done layers")
-        self.assertEqual(efl.parse_args(["--portal-url", PORTAL, "--out-dir", "x", "--csv-file", "a.csv"]).csv,
+        self.assertEqual(efl.parse_args(["--portal-url", PORTAL, "--csv-file", "a.csv"]).csv,
                          "a.csv")
+
+    def test_esri_items_and_layers_are_left_out(self):
+        esri = [
+            {"id": "x1", "title": "World Boundaries", "type": "Feature Service", "owner": "esri_boundaries",
+             "url": SERVER + "/Bounds/FeatureServer"},
+            {"id": "x2", "title": "Esri item", "type": "Feature Service", "owner": "Esri",
+             "url": SERVER + "/E/FeatureServer"},
+            {"id": "x3", "title": "Living Atlas layer", "type": "Feature Service", "owner": "gis_admin",
+             "url": "https://services.arcgis.com/P3ePLMYs2RVChkJx/arcgis/rest/services/USA/FeatureServer"},
+            {"id": "x4", "title": "Esri basemap layer", "type": "Feature Service", "owner": "gis_admin",
+             "url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/X/FeatureServer"},
+            {"id": "x5", "title": "Partner data", "type": "Feature Service", "owner": "esridata_viewer",
+             "url": SERVER + "/Partner/FeatureServer"},  # not an Esri account: kept
+        ]
+        services = dict(SERVICES, **{SERVER + "/Partner/FeatureServer": {"layers": [{"id": 0, "name": "P"}]}})
+        portal = make_portal(esri + ITEMS, services)
+        with self.assertLogs("export_feature_layers", "INFO") as logs:
+            self.main(make_fake_arcpy(COUNTS), portal, "--query-only", "--max-items", "3")
+        self.assertEqual({k[0] for k in self.rows()}, {"a1", "b2", "x5"},
+                         "--max-items counts the non-Esri items only")
+        self.assertTrue(any("2 item(s) owned by Esri accounts, 2 served by Esri" in m for m in logs.output))
+        listed = {u for u, _ in portal.seen}
+        self.assertNotIn(SERVER + "/Bounds/FeatureServer", listed, "Esri items are not even opened")
+
+    def test_esri_checks(self):
+        self.assertTrue(efl.is_esri_owner("esri_livingatlas"))
+        self.assertTrue(efl.is_esri_owner("ESRI"))
+        self.assertFalse(efl.is_esri_owner("esrimalaysia_admin"))
+        self.assertFalse(efl.is_esri_owner(None))
+        self.assertTrue(efl.is_esri_service("https://services1.arcgis.com/abc/arcgis/rest/services/x/FeatureServer"))
+        self.assertTrue(efl.is_esri_service("https://utility.arcgisonline.com/x"))
+        self.assertFalse(efl.is_esri_service("https://gis.notarcgis.com/server/rest/services/x/FeatureServer"))
+        self.assertFalse(efl.is_esri_service(SERVER))
+
+    def test_username_password_sign_in(self):
+        fake, portal = make_fake_arcpy(COUNTS), make_portal(ITEMS[:2], SERVICES)
+        os.environ["PORTAL_PASSWORD"] = "secret"
+        try:
+            code = self.main(fake, portal, auth=("--username", "portaladmin", "--token-minutes", "30"))
+        finally:
+            del os.environ["PORTAL_PASSWORD"]
+        self.assertEqual(code, 0)
+        gen = [f for u, f in portal.seen if u.endswith("/generateToken")]
+        self.assertEqual(len(gen), 1)
+        self.assertEqual((gen[0]["username"], gen[0]["expiration"]), ("portaladmin", 30))
+        signin = [c for c in fake.calls if c[0] == "signin"][0]
+        self.assertEqual(signin[2]["token"], "gen1", "arcpy uses the generated token")
+        self.assertEqual(signin[2]["token_expiry"], 1_800_000_000 + 7200)
+
+    def test_wrong_password_stops_before_any_work(self):
+        fake = make_fake_arcpy(COUNTS)
+        with self.assertLogs("export_feature_layers", "ERROR") as logs:
+            code = self.main(fake, make_portal(ITEMS, SERVICES), auth=("--username", "portaladmin", "--password", "x"))
+        self.assertEqual(code, 3)
+        self.assertEqual(fake.calls, [])
+        self.assertTrue(any("Invalid username or password" in m for m in logs.output))
+        self.assertFalse(any("x" == m.split()[-1] for m in logs.output))
+
+    def test_generated_token_is_renewed_before_it_expires(self):
+        portal = make_portal(ITEMS[:2], SERVICES, token_life=3600)
+        fake = make_fake_arcpy(COUNTS)
+        now = [portal.clock[0]]
+        client = efl.PortalClient(PORTAL, "", transport=portal)
+        session = efl.Session(fake, client, clock=lambda: now[0])
+        session.with_password("portaladmin", "secret")
+        session.keep_fresh()
+        self.assertEqual(client.token, "gen1", "plenty of time left: no renewal")
+        now[0] += 3600 - 5 * 60  # 5 minutes left
+        session.keep_fresh()
+        self.assertEqual(client.token, "gen2")
+        self.assertEqual([c[2]["token"] for c in fake.calls if c[0] == "signin"], ["gen1", "gen2"],
+                         "arcpy is signed in again with the new token")
+
+    def test_token_and_username_together_are_refused(self):
+        for args in (["--token", "t", "--username", "u"], ["--password", "p"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                efl.parse_args(["--portal-url", PORTAL] + args)
+
+    def test_password_needs_https(self):
+        client = efl.PortalClient("http://gis.example.com/portal", "", transport=make_portal([], {}))
+        with self.assertRaisesRegex(efl.PortalError, "HTTP"):
+            client.generate_token("portaladmin", "secret", 60)
 
     def test_max_items_limits_the_query(self):
         portal = make_portal(ITEMS, SERVICES)
         self.main(make_fake_arcpy(COUNTS), portal, "--query-only", "--max-items", "2")
         self.assertEqual({k[0] for k in self.rows()}, {"a1", "b2"})
-        nums = [f["num"] for u, f in portal.seen if u.endswith("/search")]
-        self.assertEqual(nums, [2], "asks for no more items than needed")
         for bad in ("0", "x"):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-                efl.parse_args(["--portal-url", PORTAL, "--out-dir", "x", "--max-items", bad])
+                efl.parse_args(["--portal-url", PORTAL, "--max-items", bad])
 
     def test_search_filters(self):
         portal = make_portal(ITEMS, SERVICES)
@@ -327,7 +422,7 @@ class RunTests(unittest.TestCase):
         sys.modules["arcpy"] = fake
         os.environ["PORTAL_TOKEN"] = "tok"
         try:
-            code = efl.main(["--portal-url", PORTAL, "--out-dir", self.out, "--query-only"],
+            code = efl.main(["--portal-url", PORTAL, "--csv-file", self.csv, "--query-only"],
                             transport=make_portal(ITEMS, SERVICES))
         finally:
             del os.environ["PORTAL_TOKEN"]
