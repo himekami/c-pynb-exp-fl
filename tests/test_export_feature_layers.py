@@ -448,6 +448,76 @@ class RunTests(unittest.TestCase):
         self.assertEqual((row["filename"], row["path"]), ("Parcels.gdb", self.fc("Parcels")))
         self.assertEqual([c[3] for c in fake.calls if c[0] == "export"], ["ExportFeatures"])
 
+    def read_log(self, path=None):
+        with open(path or os.path.join(self.out, "feature_layers.log"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_log_file_gets_stdout_and_stderr(self):
+        fake = make_fake_arcpy(COUNTS, fail={SERVER + "/Transport/FeatureServer/1"})
+        fake.conversion.ExportFeatures = (lambda orig: lambda src, out: (print("arcpy says hello"), orig(src, out)))(
+            fake.conversion.ExportFeatures)
+        before = sys.stdout, sys.stderr
+        with contextlib.redirect_stderr(io.StringIO()) as console:
+            code = self.main(fake, make_portal(ITEMS, SERVICES), "--sleep", "0")
+        self.assertEqual((sys.stdout, sys.stderr), before, "stdout and stderr are restored")
+        self.assertEqual(code, 1)
+        text = self.read_log()
+        self.assertIn("run started: export_feature_layers.py --portal-url", text)
+        self.assertIn("--token ***", text, "the token is not written")
+        self.assertNotIn("tok ", text.replace("--token ***", ""))
+        self.assertIn("Signed in to https://gis.example.com/portal as admin", text)
+        self.assertIn("ERROR Export failed for " + SERVER + "/Transport/FeatureServer/1", text)
+        self.assertIn("arcpy says hello", text, "stdout is captured too")
+        self.assertIn("Exit code 1", text)
+        self.assertIn("run ended", text)
+        self.assertIn("Export failed", console.getvalue(), "messages still show on the console")
+
+        self.main(make_fake_arcpy(COUNTS), make_portal(ITEMS, SERVICES))
+        self.assertEqual(self.read_log().count("run started"), 2, "later runs append")
+
+    def test_log_file_option_and_password_redaction(self):
+        custom = os.path.join(self.tmp.name, "logs", "export.log")
+        os.environ["PORTAL_PASSWORD"] = "secret"
+        try:
+            self.main(make_fake_arcpy(COUNTS), make_portal(ITEMS[:1], SERVICES), "--log-file", custom,
+                      auth=("--username", "portaladmin", "--password=secret"))
+        finally:
+            del os.environ["PORTAL_PASSWORD"]
+        text = self.read_log(custom)
+        self.assertIn("--password=***", text)
+        self.assertNotIn("secret", text)
+        self.assertNotIn("gen1", text, "generated tokens are not written either")
+        self.assertFalse(os.path.exists(os.path.join(self.out, "feature_layers.log")))
+
+    def test_unexpected_error_is_logged_with_its_traceback(self):
+        fake = make_fake_arcpy(COUNTS)
+        fake.SignInToPortal = None  # not callable: a bug-like failure outside the expected paths
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = self.main(fake, make_portal(ITEMS, SERVICES), "--query-only")
+        self.assertEqual(code, 3, "sign-in problems are still reported as sign-in failures")
+        fake2 = make_fake_arcpy(COUNTS)
+        fake2.management.GetCount = None
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = self.main(fake2, make_portal(ITEMS[:1], SERVICES))
+        self.assertEqual(code, 1, "an export error is recorded on the row, not fatal")
+        self.assertIn("not callable", self.rows()[("a1", "0")]["message"])
+
+        def boom(*a, **k):
+            raise RuntimeError("disk on fire")
+        with contextlib.redirect_stderr(io.StringIO()):
+            sys.modules["arcpy"] = make_fake_arcpy(COUNTS)
+            orig, efl.read_csv = efl.read_csv, boom
+            try:
+                code = efl.main(["--portal-url", PORTAL, "--csv-file", self.csv, "--token", "tok"],
+                                transport=make_portal(ITEMS, SERVICES))
+            finally:
+                efl.read_csv = orig
+        self.assertEqual(code, 6)
+        text = self.read_log()
+        self.assertIn("Unexpected error", text)
+        self.assertIn("Traceback", text)
+        self.assertIn("RuntimeError: disk on fire", text)
+
     def test_max_items_limits_the_query(self):
         portal = make_portal(ITEMS, SERVICES)
         self.main(make_fake_arcpy(COUNTS), portal, "--query-only", "--max-items", "2")

@@ -29,14 +29,20 @@ Steps
      layers already exported. Step 1 runs again only with --refresh (to pick
      up new layers), or when the CSV does not exist yet.
 
+Log file: everything the script writes to stdout and stderr is also appended
+to a log file, by default next to the CSV with the extension .log (--log-file
+to choose another). Tokens and passwords are never written to it.
+
 Run `python export_feature_layers.py --help` for options.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import datetime as _dt
 import getpass
+import io
 import json
 import logging
 import os
@@ -47,7 +53,7 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, fields as dc_fields
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, TextIO, Tuple
 
 log = logging.getLogger("export_feature_layers")
 
@@ -727,7 +733,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--query-only", action="store_true", help="Run step 1 only: save the CSV, export nothing")
     p.add_argument("--no-verify-ssl", action="store_true",
                    help="Do not verify the portal's HTTPS certificate (self-signed certificates only)")
-    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--log-file", metavar="PATH",
+                   help="Log file that gets a copy of everything written to stdout and stderr; appended to on "
+                        "every run. Default: the CSV's path with the extension .log")
+    p.add_argument("-v", "--verbose", action="store_true", help="More detail on the console and in the log file")
     args = p.parse_args(argv)
     if args.username and args.token:
         p.error("use either --token or --username, not both")
@@ -736,10 +745,109 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return args
 
 
+# ---------------------------------------------------------------------------
+# Log file: a copy of stdout and stderr
+# ---------------------------------------------------------------------------
+
+#: Options whose value is a secret, left out of the command line written to the log
+SECRET_OPTIONS = ("--token", "--password")
+
+
+def redacted_command_line(argv: List[str]) -> str:
+    out, hide_next = [], False
+    for arg in argv:
+        if hide_next and not arg.startswith("--"):
+            out.append("***")
+        elif "=" in arg and arg.split("=", 1)[0] in SECRET_OPTIONS:
+            out.append(arg.split("=", 1)[0] + "=***")
+        else:
+            out.append(arg)
+        hide_next = arg in SECRET_OPTIONS
+    return " ".join(out)
+
+
+class Tee(io.TextIOBase):
+    """A text stream that writes to the console stream and to the log file."""
+
+    def __init__(self, stream: Optional[TextIO], logfile: TextIO) -> None:
+        self.stream = stream  # None under pythonw (no console)
+        self.logfile = logfile
+
+    def write(self, text: str) -> int:
+        if self.stream is not None:
+            try:
+                self.stream.write(text)
+            except UnicodeEncodeError:  # a console that cannot show some characters
+                enc = getattr(self.stream, "encoding", None) or "ascii"
+                self.stream.write(text.encode(enc, "replace").decode(enc))
+        self.logfile.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        if self.stream is not None:
+            self.stream.flush()
+        self.logfile.flush()
+
+    def isatty(self) -> bool:
+        return bool(self.stream is not None and self.stream.isatty())
+
+    def fileno(self) -> int:
+        if self.stream is None:
+            raise io.UnsupportedOperation("no console")
+        return self.stream.fileno()
+
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        return getattr(self.stream, "encoding", None) or "utf-8"
+
+
+@contextlib.contextmanager
+def log_to_file(path: str, argv: List[str], verbose: bool) -> Iterator[None]:
+    """
+    Copy stdout and stderr to the log file (appended, so it keeps the history
+    of every run) and send the script's log messages there too.
+    """
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "a", encoding="utf-8", errors="replace", buffering=1) as logfile:
+        logfile.write("\n===== {} run started: {}\n".format(
+            now_text(), redacted_command_line(["export_feature_layers.py"] + argv)))
+        saved = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = Tee(saved[0], logfile), Tee(saved[1], logfile)
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        log.addHandler(handler)
+        log.setLevel(logging.DEBUG if verbose else logging.INFO)
+        log.propagate = False
+        try:
+            yield
+        finally:
+            log.removeHandler(handler)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            sys.stdout, sys.stderr = saved
+            logfile.write("===== {} run ended\n".format(now_text()))
+
+
 def main(argv: Optional[List[str]] = None, transport: Optional[Transport] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    csv_path = os.path.abspath(args.csv or DEFAULT_CSV)
+    log_path = os.path.abspath(args.log_file or os.path.splitext(csv_path)[0] + ".log")
+    with log_to_file(log_path, argv, args.verbose):
+        log.info("Log file: %s", log_path)
+        try:
+            code = _main(args, csv_path, transport)
+        except KeyboardInterrupt:
+            log.error("Interrupted. Run the same command again to carry on from the CSV.")
+            code = 130
+        except Exception:  # anything unexpected: keep the traceback in the log file
+            log.exception("Unexpected error")
+            code = 6
+        log.info("Exit code %d", code)
+        return code
+
+
+def _main(args: argparse.Namespace, csv_path: str, transport: Optional[Transport]) -> int:
     try:
         import arcpy  # ArcGIS Pro 3.2 Python
     except ImportError:
@@ -769,7 +877,6 @@ def main(argv: Optional[List[str]] = None, transport: Optional[Transport] = None
         log.error("Sign-in failed: %s", arcpy_error(arcpy, exc))
         return 3
 
-    csv_path = os.path.abspath(args.csv or DEFAULT_CSV)
     settings = Settings(
         out_dir=os.path.dirname(csv_path),
         csv_path=csv_path,

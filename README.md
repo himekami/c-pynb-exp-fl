@@ -67,9 +67,18 @@ python export_feature_layers.py --portal-url https://gis.example.com/portal --cs
 | `--refresh` | | Run step 1 again although the CSV exists, to pick up new layers. Layers already `DONE` stay done. |
 | `--force` | | Export again the layers already exported |
 | `--no-verify-ssl` | | Skip HTTPS certificate checks, for a portal with a self-signed certificate |
-| `-v` | | More logging |
+| `--log-file PATH` | the CSV's path with `.log`, e.g. `D:\exports\layers.log` | Log file that gets a copy of everything written to the console. Appended to on every run. |
+| `-v` | | More detail on the console and in the log file |
 
-Exit code: `0` when every layer exported or was skipped, `1` when any layer failed, `2` when arcpy is missing, `3` when sign-in failed, `4` when a portal request failed (including renewing the token), `5` when the CSV can't be read.
+Exit code: `0` when every layer exported or was skipped, `1` when any layer failed, `2` when arcpy is missing, `3` when sign-in failed, `4` when a portal request failed (including renewing the token), `5` when the CSV can't be read, `6` on an unexpected error (its traceback is in the log file), `130` when stopped with Ctrl+C.
+
+## The log file
+
+Everything the script writes to stdout and stderr shows on the console and is also saved to a log file. By default the log file sits next to the CSV with the extension `.log`, for example `D:\exports\layers.log`. Use `--log-file` to put it somewhere else.
+
+- **Kept across runs:** each run is appended, between a `run started` line (with the command line) and a `run ended` line, so the file keeps the history of a resumed export.
+- **What's in it:** sign-in, the step 1 query, each export with its result, errors from arcpy, anything printed to the console, the exit code, and the full traceback of an unexpected error. `-v` adds more detail.
+- **What's left out:** tokens and passwords. Their values are replaced with `***` in the recorded command line.
 
 ## The CSV
 

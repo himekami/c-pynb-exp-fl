@@ -5,3 +5,4 @@ venv/
 feature_layers.csv
 *.gdb/
 feature_layers.csv.tmp
+*.log
