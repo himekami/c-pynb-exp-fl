@@ -17,7 +17,8 @@ Steps
        - items owned by Esri accounts (owner "esri" or "esri_...")
        - feature layers served by Esri (*.arcgis.com, *.arcgisonline.com,
          *.esri.com), e.g. Living Atlas layers
-     --max-items limits how many items are saved.
+     --owner keeps only the items of the given owners, --exclude-owner leaves
+     owners out, and --max-items limits how many items are saved.
   2. Iterate through the CSV and export the layers one at a time, each to its
      own file geodatabase in its own folder inside the CSV's folder:
      <csv folder>/<name>/<name>.gdb/<name>. Feature layers go through
@@ -53,7 +54,7 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, fields as dc_fields
-from typing import Any, Callable, Dict, Iterator, List, Optional, TextIO, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, TextIO, Tuple
 
 log = logging.getLogger("export_feature_layers")
 
@@ -208,12 +209,12 @@ class PortalClient:
             raise PortalError("the token is not signed in to {}".format(self.portal_url))
         return info["username"]
 
-    def search_feature_services(self, extra_query: Optional[str] = None, owner: Optional[str] = None,
+    def search_feature_services(self, extra_query: Optional[str] = None, owners: Sequence[str] = (),
                                 page_size: int = 100) -> Iterator[Dict[str, Any]]:
-        """All Feature Service items the signed-in user can see, sorted by title."""
+        """All Feature Service items the signed-in user can see (of the given owners, if any), sorted by title."""
         q = 'type:"Feature Service"'
-        if owner:
-            q += ' AND owner:"{}"'.format(owner)
+        if owners:
+            q += " AND ({})".format(" OR ".join('owner:"{}"'.format(o) for o in owners))
         if extra_query:
             q += " AND ({})".format(extra_query)
         start = 1
@@ -418,6 +419,8 @@ class Settings:
     force: bool = False
     query_only: bool = False
     refresh: bool = False
+    owners: Tuple[str, ...] = ()          # step 1: only these owners (empty: all)
+    exclude_owners: Tuple[str, ...] = ()  # step 1: never these owners
 
 
 class Session:
@@ -493,7 +496,7 @@ def totals_of(jobs: List[Job]) -> Dict[str, int]:
 # ---------------------------------------------------------------------------
 
 def query_portal(client: PortalClient, settings: Settings, query: Optional[str] = None,
-                 owner: Optional[str] = None, previous: Optional[List[Job]] = None) -> List[Job]:
+                 previous: Optional[List[Job]] = None) -> List[Job]:
     """
     Query the portal for feature layers and save them to the CSV, one row per
     layer. With `previous` (an earlier CSV, on --refresh), layers already DONE
@@ -501,9 +504,23 @@ def query_portal(client: PortalClient, settings: Settings, query: Optional[str] 
     """
     log.info("Step 1: querying %s for feature layers%s", client.portal_url,
              " (at most {} items)".format(settings.max_items) if settings.max_items else "")
+    if settings.owners:
+        log.info("Only items owned by: %s", ", ".join(settings.owners))
+    if settings.exclude_owners:
+        log.info("Leaving out items owned by: %s", ", ".join(settings.exclude_owners))
+    wanted = {o.lower() for o in settings.owners}
+    unwanted = {o.lower() for o in settings.exclude_owners}
     jobs: List[Job] = []
-    items = esri_owned = esri_served = 0
-    for item in client.search_feature_services(query, owner):
+    items = esri_owned = esri_served = other_owner = excluded_owner = 0
+    for item in client.search_feature_services(query, settings.owners):
+        item_owner = str(item.get("owner") or "").lower()
+        if wanted and item_owner not in wanted:  # the portal search on owner is not always exact
+            other_owner += 1
+            continue
+        if item_owner in unwanted:
+            excluded_owner += 1
+            log.debug("Left out (owner %s excluded): %s", item.get("owner"), item.get("title"))
+            continue
         if is_esri_owner(item.get("owner")):
             esri_owned += 1
             log.debug("Left out (Esri owner %s): %s", item.get("owner"), item.get("title"))
@@ -540,6 +557,10 @@ def query_portal(client: PortalClient, settings: Settings, query: Optional[str] 
     log.info("Step 1: %d layer(s) in %d item(s) saved to %s", len(jobs), items, settings.csv_path)
     if esri_owned or esri_served:
         log.info("Left out: %d item(s) owned by Esri accounts, %d served by Esri", esri_owned, esri_served)
+    if excluded_owner:
+        log.info("Left out: %d item(s) of the excluded owners", excluded_owner)
+    if other_owner:
+        log.debug("Left out: %d item(s) of other owners the search returned", other_owner)
     return jobs
 
 
@@ -648,7 +669,7 @@ def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], Non
 
 
 def run(arcpy: Any, client: PortalClient, settings: Settings, query: Optional[str] = None,
-        owner: Optional[str] = None, sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] = time.sleep,
         before_export: Callable[[], None] = lambda: None) -> Dict[str, int]:
     os.makedirs(settings.out_dir, exist_ok=True)
     os.makedirs(os.path.dirname(settings.csv_path) or ".", exist_ok=True)
@@ -664,8 +685,11 @@ def run(arcpy: Any, client: PortalClient, settings: Settings, query: Optional[st
     if existing and not settings.refresh:
         log.info("Step 1 skipped: %s already lists the layers (use --refresh to query the portal again)",
                  settings.csv_path)
+        if settings.owners or settings.exclude_owners or query or settings.max_items:
+            log.warning("--owner, --exclude-owner, --query and --max-items only apply to step 1, which is "
+                        "skipped because the CSV exists. Add --refresh to query the portal again with them.")
     else:
-        query_portal(client, settings, query, owner, previous=existing)
+        query_portal(client, settings, query, previous=existing)
 
     if settings.query_only:
         log.info("--query-only: nothing exported")
@@ -685,6 +709,24 @@ def _non_negative_seconds(text: str) -> float:
     if value < 0 or value != value or value == float("inf"):
         raise argparse.ArgumentTypeError("must be a finite number of seconds >= 0")
     return value
+
+
+def _names(text: str) -> List[str]:
+    names = [n.strip() for n in text.split(",") if n.strip()]
+    if not names:
+        raise argparse.ArgumentTypeError("no user name given")
+    for n in names:
+        if '"' in n or " " in n:
+            raise argparse.ArgumentTypeError("not a user name: {!r}".format(n))
+    return names
+
+
+def _unique(groups: Iterable[List[str]]) -> Tuple[str, ...]:
+    seen: Dict[str, str] = {}
+    for group in groups:
+        for name in group:
+            seen.setdefault(name.lower(), name)
+    return tuple(seen.values())
 
 
 def _positive_int(text: str) -> int:
@@ -722,7 +764,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                             DEFAULT_CSV))
     p.add_argument("--max-items", type=_positive_int, metavar="N",
                    help="Step 1: save at most N non-Esri feature layer items (default: all)")
-    p.add_argument("--owner", help="Step 1: only items owned by this user")
+    p.add_argument("--owner", dest="owners", action="append", type=_names, default=[], metavar="USER[,USER...]",
+                   help="Step 1: only items owned by these users. Repeat it or separate names with commas, "
+                        "e.g. --owner gis_admin,editor1 (default: every owner)")
+    p.add_argument("--exclude-owner", dest="exclude_owners", action="append", type=_names, default=[],
+                   metavar="USER[,USER...]",
+                   help="Step 1: leave out items owned by these users. Repeat it or separate names with commas")
     p.add_argument("--query", help='Step 1: extra portal search terms, e.g. \'tags:"parcels"\'')
     p.add_argument("--sleep", type=_non_negative_seconds, default=0.0, metavar="SECONDS",
                    help="Step 2: pause this many seconds between exports to throttle the run (default: 0)")
@@ -742,6 +789,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         p.error("use either --token or --username, not both")
     if args.password and not args.username:
         p.error("--password needs --username")
+    args.owners = _unique(args.owners)
+    args.exclude_owners = _unique(args.exclude_owners)
+    both = {o.lower() for o in args.owners} & {o.lower() for o in args.exclude_owners}
+    if both:
+        p.error("an owner cannot be in both --owner and --exclude-owner: {}".format(", ".join(sorted(both))))
     return args
 
 
@@ -882,9 +934,10 @@ def _main(args: argparse.Namespace, csv_path: str, transport: Optional[Transport
         csv_path=csv_path,
         max_items=args.max_items, sleep_seconds=args.sleep, force=args.force,
         query_only=args.query_only, refresh=args.refresh,
+        owners=args.owners, exclude_owners=args.exclude_owners,
     )
     try:
-        totals = run(arcpy, client, settings, args.query, args.owner, before_export=session.keep_fresh)
+        totals = run(arcpy, client, settings, args.query, before_export=session.keep_fresh)
     except PortalError as exc:
         log.error("Portal request failed: %s. Run again to carry on from the CSV.", exc)
         return 4

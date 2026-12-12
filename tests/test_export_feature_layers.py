@@ -315,7 +315,7 @@ class RunTests(unittest.TestCase):
 
     def test_query_only_exports_nothing(self):
         fake = make_fake_arcpy(COUNTS)
-        code = self.main(fake, make_portal(ITEMS, SERVICES), "--query-only", "--owner", "gis", "--query", "tags:x")
+        code = self.main(fake, make_portal(ITEMS, SERVICES), "--query-only", "--query", "tags:x")
         self.assertEqual(code, 1)  # the unreadable service
         self.assertFalse([c for c in fake.calls if c[0] == "export"])
         self.assertEqual({r["status"] for r in self.rows().values()}, {"PENDING", "FAILED"})
@@ -530,7 +530,48 @@ class RunTests(unittest.TestCase):
         portal = make_portal(ITEMS, SERVICES)
         self.main(make_fake_arcpy(COUNTS), portal, "--query-only", "--owner", "gis", "--query", 'tags:"x"')
         q = [f for u, f in portal.seen if u.endswith("/search")][0]["q"]
-        self.assertEqual(q, 'type:"Feature Service" AND owner:"gis" AND (tags:"x")')
+        self.assertEqual(q, 'type:"Feature Service" AND (owner:"gis") AND (tags:"x")')
+
+    def owned_items(self):
+        owners = {"a1": "gis_admin", "b2": "Editor1", "d4": "editor2", "e5": "gis_admin_old"}
+        return [dict(i, owner=owners.get(i["id"], "")) for i in ITEMS]
+
+    def test_owner_filter(self):
+        portal = make_portal(self.owned_items(), SERVICES)
+        with self.assertLogs("export_feature_layers", "INFO"):
+            self.main(make_fake_arcpy(COUNTS), portal, "--query-only",
+                      "--owner", "gis_admin,editor1", "--owner", "GIS_ADMIN")
+        q = [f for u, f in portal.seen if u.endswith("/search")][0]["q"]
+        self.assertEqual(q, 'type:"Feature Service" AND (owner:"gis_admin" OR owner:"editor1")',
+                         "several owners, duplicates dropped")
+        self.assertEqual({k[0] for k in self.rows()}, {"a1", "b2"},
+                         "exact owner names only (case ignored): gis_admin_old is not gis_admin")
+
+    def test_exclude_owner(self):
+        with self.assertLogs("export_feature_layers", "INFO") as logs:
+            self.main(make_fake_arcpy(COUNTS), make_portal(self.owned_items(), SERVICES), "--query-only",
+                      "--exclude-owner", "editor1", "--exclude-owner", "Editor2")
+        self.assertEqual({k[0] for k in self.rows()}, {"a1", "e5"})
+        self.assertTrue(any("2 item(s) of the excluded owners" in m for m in logs.output))
+
+    def test_owner_options_warn_when_step_1_is_skipped(self):
+        self.main(make_fake_arcpy(COUNTS), make_portal(self.owned_items(), SERVICES), "--query-only")
+        portal = make_portal(self.owned_items(), SERVICES)
+        with self.assertLogs("export_feature_layers", "WARNING") as logs:
+            self.main(make_fake_arcpy(COUNTS), portal, "--query-only", "--owner", "gis_admin")
+        self.assertTrue(any("Add --refresh" in m for m in logs.output))
+        self.assertFalse(self.searched(portal))
+        self.main(make_fake_arcpy(COUNTS), make_portal(self.owned_items(), SERVICES), "--query-only",
+                  "--owner", "gis_admin", "--refresh")
+        self.assertEqual({k[0] for k in self.rows()}, {"a1"}, "--refresh applies the owner filter")
+
+    def test_owner_option_parsing(self):
+        args = efl.parse_args(["--portal-url", PORTAL, "--owner", " a , b", "--exclude-owner", "c"])
+        self.assertEqual((args.owners, args.exclude_owners), (("a", "b"), ("c",)))
+        self.assertEqual(efl.parse_args(["--portal-url", PORTAL]).owners, ())
+        for bad in (["--owner", ","], ["--owner", 'a"b'], ["--owner", "a", "--exclude-owner", "A"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                efl.parse_args(["--portal-url", PORTAL] + bad)
 
     def test_sleep_between_exports_only(self):
         fake = make_fake_arcpy(COUNTS)

@@ -41,6 +41,15 @@ Use one of these:
 
 If the run stops part-way, for example from a closed window, a crash or an expired token, run the same command again. It carries on from the next layer that isn't exported yet.
 
+To export only the items of some owners, or leave some owners out:
+
+```bat
+python export_feature_layers.py --portal-url https://gis.example.com/portal --csv-file D:\exports\layers.csv --token --owner gis_admin,editor1
+python export_feature_layers.py --portal-url https://gis.example.com/portal --csv-file D:\exports\layers.csv --token --exclude-owner test_user
+```
+
+Owner names must match exactly; case is ignored. The owner filters, `--query` and `--max-items` apply to step 1 only. If the CSV already exists, step 1 is skipped and the script warns that the filters weren't used: add `--refresh` to query the portal again with them. With `--refresh`, layers of owners now filtered out drop out of the CSV; their exported geodatabases stay on disk.
+
 To try it on a few items first:
 
 ```bat
@@ -60,7 +69,8 @@ python export_feature_layers.py --portal-url https://gis.example.com/portal --cs
 | `--token-expiry` | 60 minutes from now (`PORTAL_TOKEN_EXPIRY`) | Epoch seconds or milliseconds, or `+MIN` |
 | `--csv-file PATH` (or `--csv`) | `feature_layers.csv` in the current folder | Name and path of the reference CSV of layers and statuses, e.g. `D:\exports\layers.csv`. The geodatabases are saved in the same folder. A missing folder is created. Use the same path on every run so the script can carry on from it. |
 | `--max-items N` | all | Step 1: save at most N non-Esri items |
-| `--owner USER` | | Step 1: only items owned by this user |
+| `--owner USER[,USER...]` | every owner | Step 1: only items owned by these users. Repeat the option or separate names with commas. |
+| `--exclude-owner USER[,USER...]` | | Step 1: leave out items owned by these users |
 | `--query TERMS` | | Step 1: extra portal search terms, e.g. `tags:"parcels"` |
 | `--sleep SECONDS` | `0` | Step 2: pause between exports. Fractions are allowed. |
 | `--query-only` | | Run step 1 only: save the CSV and export nothing |
