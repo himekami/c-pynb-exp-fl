@@ -4,7 +4,9 @@ import csv
 import io
 import os
 import sys
+import multiprocessing
 import tempfile
+import time
 import types
 import unittest
 from types import SimpleNamespace
@@ -20,14 +22,31 @@ class ExecuteError(Exception):
     pass
 
 
-def make_fake_arcpy(counts, fail=()):
-    """`counts` maps a layer URL to its feature count; URLs in `fail` raise ExecuteError."""
+def make_fake_arcpy(counts, fail=(), delay=None, trace=None, signin_error=None):
+    """
+    `counts` maps a layer URL to its feature count; URLs in `fail` raise
+    ExecuteError; `delay` maps URLs to seconds an export takes. `trace` is a
+    file that gets a line per sign-in and export (visible across processes).
+    """
     calls = []
     written = {}
+
+    def note(*parts):
+        if trace:
+            with open(trace, "a") as fh:
+                fh.write(" ".join(str(p) for p in parts) + "\n")
+
+    def sign_in(*a, **k):
+        if signin_error:
+            raise ExecuteError(signin_error)
+        calls.append(("signin", a, k))
+        note("signin", os.getpid(), k.get("token"))
 
     def exporter(tool):
         def export(src, out):
             calls.append(("export", src, out, tool))
+            note("export", os.getpid(), src)
+            time.sleep((delay or {}).get(src, 0))
             assert os.path.isdir(os.path.dirname(out)) and out.endswith(".gdb" + os.sep + os.path.basename(out))
             if src in fail:
                 raise ExecuteError("boom")
@@ -49,7 +68,7 @@ def make_fake_arcpy(counts, fail=()):
     fake.env = SimpleNamespace(overwriteOutput=False)
     fake.ExecuteError = ExecuteError
     fake.GetMessages = lambda severity=0: "ERROR 999999: Something unexpected caused the tool to fail."
-    fake.SignInToPortal = lambda *a, **k: calls.append(("signin", a, k))
+    fake.SignInToPortal = sign_in
     fake.calls = calls
     return fake
 
@@ -612,6 +631,77 @@ class RunTests(unittest.TestCase):
         for bad in (["--status", "SKIPPED"], ["--status", "nope"], ["--status", ","]):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 efl.parse_args(["--portal-url", PORTAL] + bad)
+
+    # --timeout: exports run in a worker process (forked here, so it shares the fake arcpy)
+
+    def test_timeout_stops_a_slow_layer_and_moves_on(self):
+        trace = os.path.join(self.tmp.name, "trace.txt")
+        slow = SERVER + "/Transport/FeatureServer/0"
+        fake = make_fake_arcpy(COUNTS, delay={slow: 30}, fail={SERVER + "/Transport/FeatureServer/1"}, trace=trace)
+        sys.modules["arcpy"] = fake
+        started = time.time()
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = efl.main(["--portal-url", PORTAL, "--csv-file", self.csv, "--token", "tok", "--timeout", "1"],
+                            transport=make_portal(ITEMS, SERVICES), worker_context=multiprocessing.get_context("fork"))
+        self.assertLess(time.time() - started, 20, "the slow export was not waited for")
+        self.assertEqual(code, 1)
+        rows = self.rows()
+        self.assertEqual(rows[("b2", "0")]["status"], "FAILED")
+        self.assertIn("Timed out after 1 s", rows[("b2", "0")]["message"])
+        self.assertEqual(rows[("b2", "1")]["status"], "FAILED")
+        self.assertIn("999999", rows[("b2", "1")]["message"], "export errors come back from the worker")
+        for key in (("a1", "0"), ("b2", "5"), ("e5", "3")):
+            self.assertEqual(rows[key]["status"], "DONE", key)
+        self.assertEqual(rows[("a1", "0")]["feature_count"], "1200")
+        self.assertTrue(os.path.isfile(self.fc("Parcels")))
+
+        with open(trace) as fh:
+            lines = [l.split() for l in fh]
+        parent = os.getpid()
+        workers = []
+        for kind, pid, _ in lines:
+            if kind == "export":
+                self.assertNotEqual(int(pid), parent, "exports run in the worker")
+                if pid not in workers:
+                    workers.append(pid)
+        self.assertEqual(len(workers), 2, "a new worker took over after the timeout")
+        self.assertIn(["signin", workers[1], "tok"], lines, "the new worker signed in too")
+        self.assertIn("Timed out", self.read_log())
+
+    def test_worker_signs_in_again_after_a_token_renewal(self):
+        trace = os.path.join(self.tmp.name, "trace.txt")
+        sys.modules["arcpy"] = make_fake_arcpy(COUNTS, trace=trace)
+        token = ["gen1"]
+        worker = efl.ExportWorker(5, lambda: (PORTAL, {"token": token[0], "token_referer": PORTAL,
+                                                       "token_expiry": 1}),
+                                  multiprocessing.get_context("fork"))
+        try:
+            os.makedirs(self.out)
+            job = efl.Job(layer_url=SERVER + "/Parcels/FeatureServer/0", path=self.fc("Parcels"))
+            self.assertEqual(worker.export(job), 1200)
+            token[0] = "gen2"
+            job2 = efl.Job(layer_url=SERVER + "/Parcels2/FeatureServer/3", path=self.fc("P2"))
+            self.assertEqual(worker.export(job2), 3)
+        finally:
+            worker.close()
+        with open(trace) as fh:
+            signins = [l.split()[2] for l in fh if l.startswith("signin")]
+        self.assertEqual(signins, ["gen1", "gen2"])
+
+    def test_worker_that_cannot_sign_in_fails_the_layer(self):
+        sys.modules["arcpy"] = make_fake_arcpy(COUNTS, signin_error="bad token")
+        worker = efl.ExportWorker(5, lambda: (PORTAL, {"token": "t"}), multiprocessing.get_context("fork"))
+        try:
+            with self.assertRaisesRegex(RuntimeError, "could not start: bad token"):
+                worker.export(efl.Job(layer_url=SERVER + "/Parcels/FeatureServer/0", path=self.fc("Parcels")))
+        finally:
+            worker.close()
+
+    def test_timeout_option_parsing(self):
+        self.assertEqual(efl.parse_args(["--portal-url", PORTAL]).timeout, 0)
+        self.assertEqual(efl.parse_args(["--portal-url", PORTAL, "--timeout", "900"]).timeout, 900)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            efl.parse_args(["--portal-url", PORTAL, "--timeout", "-5"])
 
     def test_owner_option_parsing(self):
         args = efl.parse_args(["--portal-url", PORTAL, "--owner", " a , b", "--exclude-owner", "c"])

@@ -23,7 +23,9 @@ Steps
      own file geodatabase in its own folder inside the CSV's folder:
      <csv folder>/<name>/<name>.gdb/<name>. Feature layers go through
      ExportFeatures, tables (no geometry) through ExportTable. --sleep pauses
-     between exports to throttle the run.
+     between exports to throttle the run. --timeout limits how long one layer
+     may take: the export is stopped, the layer marked FAILED, and the run
+     moves on to the next layer.
   3. After each layer, save its export status in the same CSV, in the status
      column (DONE, FAILED, ...).
   4. Later runs refer to the CSV for the next layer to export and skip the
@@ -47,6 +49,7 @@ import getpass
 import io
 import json
 import logging
+import multiprocessing
 import os
 import re
 import ssl
@@ -461,11 +464,16 @@ class Session:
         log.info("Got a token for %s, valid until %s", self._username,
                  _dt.datetime.fromtimestamp(self.expires).isoformat(timespec="minutes"))
 
+    def arcpy_sign_in(self) -> Tuple[str, Dict[str, Any]]:
+        """The arguments of arcpy.SignInToPortal for the current token (also used by the export worker)."""
+        return self.client.portal_url, {"token": self.client.token, "token_referer": self.client.referer,
+                                        "token_expiry": int(self.expires)}
+
     def _sign_in_arcpy(self) -> None:
         """Sign arcpy in with the token, so ExportFeatures can read secured layers."""
         log.info("Signing arcpy in to %s with the token (referer %s)", self.client.portal_url, self.client.referer)
-        self.arcpy.SignInToPortal(self.client.portal_url, token=self.client.token,
-                                  token_referer=self.client.referer, token_expiry=int(self.expires))
+        url, kwargs = self.arcpy_sign_in()
+        self.arcpy.SignInToPortal(url, **kwargs)
 
     def keep_fresh(self) -> None:
         """Before each export: renew a generated token that is about to expire."""
@@ -618,29 +626,157 @@ def next_layers(jobs: List[Job], force: bool, exists: Callable[[str], bool] = os
     return found, selected
 
 
-def export_layer(arcpy: Any, job: Job) -> int:
+def export_to_gdb(arcpy: Any, layer_url: str, path: str, layer_type: str) -> Tuple[int, str]:
     """
     Export one layer to its own file geodatabase (created if missing), in its
-    own folder. Updates job.path to the feature class or table written, and
-    returns its row count.
+    own folder. Returns the row count and the path of the feature class or
+    table written.
     """
-    gdb = os.path.dirname(job.path)
+    gdb = os.path.dirname(path)
     folder = os.path.dirname(gdb)
     os.makedirs(folder, exist_ok=True)
     if not arcpy.Exists(gdb):
         arcpy.management.CreateFileGDB(folder, os.path.basename(gdb))
-    name = arcpy.ValidateTableName(os.path.basename(job.path), gdb)  # e.g. a name starting with a digit
+    name = arcpy.ValidateTableName(os.path.basename(path), gdb)  # e.g. a name starting with a digit
     out = os.path.join(gdb, name)
-    if job.layer_type == TABLE:
-        arcpy.conversion.ExportTable(job.layer_url, out)
+    if layer_type == TABLE:
+        arcpy.conversion.ExportTable(layer_url, out)
     else:
-        arcpy.conversion.ExportFeatures(job.layer_url, out)
-    job.path = out
-    return int(arcpy.management.GetCount(out).getOutput(0))
+        arcpy.conversion.ExportFeatures(layer_url, out)
+    return int(arcpy.management.GetCount(out).getOutput(0)), out
+
+
+def export_layer(arcpy: Any, job: Job) -> int:
+    """Export one layer in this process (no time limit); updates job.path and returns the row count."""
+    count, job.path = export_to_gdb(arcpy, job.layer_url, job.path, job.layer_type)
+    return count
+
+
+# ---------------------------------------------------------------------------
+# --timeout: exports in a worker process that can be stopped
+# ---------------------------------------------------------------------------
+
+class ExportTimeout(RuntimeError):
+    pass
+
+
+def _worker_main(conn: Any, sign_in: Tuple[str, Dict[str, Any]]) -> None:
+    """The worker process: import arcpy, sign in, then export the layers it is sent, one at a time."""
+    try:
+        import arcpy
+        arcpy.env.overwriteOutput = True
+        arcpy.SignInToPortal(sign_in[0], **sign_in[1])
+        conn.send(("ready",))
+    except BaseException as exc:  # noqa: BLE001 (reported to the main process)
+        conn.send(("error", "the export process could not start: {}".format(exc)))
+        return
+    while True:
+        try:
+            msg = conn.recv()
+        except (EOFError, OSError):
+            return
+        if msg[0] == "stop":
+            return
+        if msg[0] == "signin":  # a renewed token
+            try:
+                arcpy.SignInToPortal(msg[1], **msg[2])
+            except Exception:  # noqa: BLE001 (the next export reports the problem)
+                pass
+            continue
+        try:
+            count, out = export_to_gdb(arcpy, msg[1], msg[2], msg[3])
+            conn.send(("ok", count, out))
+        except Exception as exc:  # noqa: BLE001
+            conn.send(("error", arcpy_error(arcpy, exc)))
+
+
+class ExportWorker:
+    """
+    Runs the exports in a separate process, so an export that takes longer
+    than `timeout` seconds can be stopped. The process is started on first
+    use (importing arcpy and signing in do not count towards the timeout) and
+    started again after a timeout.
+    """
+
+    #: How long the worker may take to import arcpy and sign in
+    START_SECONDS = 600
+
+    def __init__(self, timeout: float, sign_in: Callable[[], Tuple[str, Dict[str, Any]]],
+                 context: Any = None) -> None:
+        self.timeout = timeout
+        self.sign_in = sign_in
+        self.ctx = context or multiprocessing.get_context()
+        self.proc: Any = None
+        self.conn: Any = None
+        self.token: Optional[str] = None
+
+    def _start(self) -> None:
+        log.info("Starting an export process (timeout %g s per layer)", self.timeout)
+        args = self.sign_in()
+        self.conn, child = self.ctx.Pipe()
+        self.proc = self.ctx.Process(target=_worker_main, args=(child, args), daemon=True)
+        self.proc.start()
+        child.close()
+        self.token = args[1].get("token")
+        if not self.conn.poll(self.START_SECONDS):
+            self.stop()
+            raise RuntimeError("the export process did not start within {} s".format(self.START_SECONDS))
+        msg = self._recv()
+        if msg[0] != "ready":
+            self.stop()
+            raise RuntimeError(msg[1])
+
+    def _recv(self) -> Tuple[Any, ...]:
+        try:
+            return self.conn.recv()
+        except (EOFError, OSError):
+            self.stop()
+            raise RuntimeError("the export process ended unexpectedly")
+
+    def export(self, job: Job) -> int:
+        if self.proc is None or not self.proc.is_alive():
+            self._start()
+        url, kwargs = self.sign_in()
+        if kwargs.get("token") != self.token:  # the token was renewed
+            self.conn.send(("signin", url, kwargs))
+            self.token = kwargs.get("token")
+        self.conn.send(("export", job.layer_url, job.path, job.layer_type))
+        if not self.conn.poll(self.timeout):
+            self.stop()
+            raise ExportTimeout("Timed out after {:g} s (--timeout); the export was stopped and the run moved "
+                                "on to the next layer".format(self.timeout))
+        msg = self._recv()
+        if msg[0] == "ok":
+            job.path = msg[2]
+            return int(msg[1])
+        raise RuntimeError(msg[1])
+
+    def stop(self) -> None:
+        """Stop the worker at once (after a timeout or a failure)."""
+        if self.proc is not None:
+            self.proc.terminate()
+            self.proc.join(10)
+            if self.proc.is_alive():
+                self.proc.kill()
+                self.proc.join(10)
+        if self.conn is not None:
+            self.conn.close()
+        self.proc = self.conn = None
+
+    def close(self) -> None:
+        """Let an idle worker finish, then make sure it has."""
+        if self.proc is not None and self.proc.is_alive():
+            try:
+                self.conn.send(("stop",))
+            except (OSError, ValueError):
+                pass
+            self.proc.join(10)
+        self.stop()
 
 
 def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], None] = time.sleep,
-                    before_export: Callable[[], None] = lambda: None) -> Dict[str, int]:
+                    before_export: Callable[[], None] = lambda: None,
+                    export: Optional[Callable[[Job], int]] = None) -> Dict[str, int]:
     """Iterate through the CSV and export its layers one at a time, saving each status in the CSV."""
     jobs = read_csv(settings.csv_path)
     found, selected = next_layers(jobs, settings.force, arcpy.Exists, settings.statuses, settings.item_ids)
@@ -684,8 +820,11 @@ def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], Non
         j.status, j.message, j.updated_at = EXPORTING, "", now_text()
         out.save(jobs)  # step 3: the status is in the CSV while the export runs
         try:
-            j.feature_count = str(export_layer(arcpy, j))
+            j.feature_count = str(export(j) if export else export_layer(arcpy, j))
             j.status = DONE
+        except ExportTimeout as exc:
+            j.status, j.message = FAILED, str(exc)
+            log.error("Export of %s: %s", j.layer_url, j.message)
         except Exception as exc:  # any failure is recorded; continue with the next layer
             j.status, j.message = FAILED, arcpy_error(arcpy, exc)[:1000]
             log.error("Export failed for %s: %s", j.layer_url, j.message)
@@ -700,7 +839,8 @@ def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], Non
 
 def run(arcpy: Any, client: PortalClient, settings: Settings, query: Optional[str] = None,
         sleep: Callable[[float], None] = time.sleep,
-        before_export: Callable[[], None] = lambda: None) -> Dict[str, int]:
+        before_export: Callable[[], None] = lambda: None,
+        export: Optional[Callable[[Job], int]] = None) -> Dict[str, int]:
     os.makedirs(settings.out_dir, exist_ok=True)
     os.makedirs(os.path.dirname(settings.csv_path) or ".", exist_ok=True)
     log.info("Reference CSV: %s (geodatabases go in %s)", settings.csv_path, settings.out_dir)
@@ -724,7 +864,7 @@ def run(arcpy: Any, client: PortalClient, settings: Settings, query: Optional[st
     if settings.query_only:
         log.info("--query-only: nothing exported")
         return totals_of(read_csv(settings.csv_path))
-    return export_from_csv(arcpy, settings, sleep, before_export)
+    return export_from_csv(arcpy, settings, sleep, before_export, export)
 
 
 # ---------------------------------------------------------------------------
@@ -809,6 +949,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    metavar="USER[,USER...]",
                    help="Step 1: leave out items owned by these users. Repeat it or separate names with commas")
     p.add_argument("--query", help='Step 1: extra portal search terms, e.g. \'tags:"parcels"\'')
+    p.add_argument("--timeout", type=_non_negative_seconds, default=0.0, metavar="SECONDS",
+                   help="Step 2: longest time one layer's export may take. When it is exceeded the export is "
+                        "stopped, the layer is marked FAILED and the run moves on to the next layer. "
+                        "Default: 0, no limit")
     p.add_argument("--sleep", type=_non_negative_seconds, default=0.0, metavar="SECONDS",
                    help="Step 2: pause this many seconds between exports to throttle the run (default: 0)")
     p.add_argument("--status", dest="statuses", action="append", type=_statuses, default=[],
@@ -928,7 +1072,8 @@ def log_to_file(path: str, argv: List[str], verbose: bool) -> Iterator[None]:
             logfile.write("===== {} run ended\n".format(now_text()))
 
 
-def main(argv: Optional[List[str]] = None, transport: Optional[Transport] = None) -> int:
+def main(argv: Optional[List[str]] = None, transport: Optional[Transport] = None,
+         worker_context: Any = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(argv)
     csv_path = os.path.abspath(args.csv or DEFAULT_CSV)
@@ -936,7 +1081,7 @@ def main(argv: Optional[List[str]] = None, transport: Optional[Transport] = None
     with log_to_file(log_path, argv, args.verbose):
         log.info("Log file: %s", log_path)
         try:
-            code = _main(args, csv_path, transport)
+            code = _main(args, csv_path, transport, worker_context)
         except KeyboardInterrupt:
             log.error("Interrupted. Run the same command again to carry on from the CSV.")
             code = 130
@@ -947,7 +1092,8 @@ def main(argv: Optional[List[str]] = None, transport: Optional[Transport] = None
         return code
 
 
-def _main(args: argparse.Namespace, csv_path: str, transport: Optional[Transport]) -> int:
+def _main(args: argparse.Namespace, csv_path: str, transport: Optional[Transport],
+          worker_context: Any = None) -> int:
     try:
         import arcpy  # ArcGIS Pro 3.2 Python
     except ImportError:
@@ -986,7 +1132,13 @@ def _main(args: argparse.Namespace, csv_path: str, transport: Optional[Transport
         statuses=args.statuses, item_ids=args.item_ids,
     )
     try:
-        totals = run(arcpy, client, settings, args.query, before_export=session.keep_fresh)
+        worker = ExportWorker(args.timeout, session.arcpy_sign_in, worker_context) if args.timeout else None
+        try:
+            totals = run(arcpy, client, settings, args.query, before_export=session.keep_fresh,
+                         export=worker.export if worker else None)
+        finally:
+            if worker:
+                worker.close()
     except PortalError as exc:
         log.error("Portal request failed: %s. Run again to carry on from the CSV.", exc)
         return 4

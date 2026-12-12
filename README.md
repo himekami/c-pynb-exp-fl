@@ -68,6 +68,24 @@ python export_feature_layers.py --portal-url https://gis.example.com/portal --cs
 - **Rows not selected** keep their status in the CSV, even `EXPORTING`, and aren't counted in the exit code.
 - **Item ids not in the CSV** are listed in a warning; run with `--refresh` if they're new in the portal.
 
+### Time limit per layer
+
+```bat
+python export_feature_layers.py --portal-url https://gis.example.com/portal --csv-file D:\exports\layers.csv --token --timeout 1800
+```
+
+An arcpy export can't be stopped part-way inside the script's own process, so with `--timeout` the exports run in a separate worker process:
+
+- **Startup:** the worker starts once. It imports arcpy and signs in with the same token, which takes a few seconds and doesn't count towards the limit.
+- **Exports:** each export is then sent to the worker. A renewed token (with `--username`) is passed on to it.
+- **When a layer exceeds the limit:** the worker is stopped, and the layer is marked `FAILED` with the message `Timed out after N s ...`. A new worker starts for the next layer.
+- **Leftovers:** the stopped export may leave a partial feature class or table in that layer's geodatabase. The next export of the layer overwrites it.
+- **Retrying:** to retry the layers that timed out with a longer limit, run with `--status FAILED --timeout 7200`.
+
+Without `--timeout`, exports run in the main process with no limit, as before.
+
+The script's own portal requests (sign-in, `generateToken`, the step 1 search and listing each service's layers) each time out after 120 seconds, whether or not `--timeout` is set.
+
 To try it on a few items first:
 
 ```bat
@@ -90,6 +108,7 @@ python export_feature_layers.py --portal-url https://gis.example.com/portal --cs
 | `--owner USER[,USER...]` | every owner | Step 1: only items owned by these users. Repeat the option or separate names with commas. |
 | `--exclude-owner USER[,USER...]` | | Step 1: leave out items owned by these users |
 | `--query TERMS` | | Step 1: extra portal search terms, e.g. `tags:"parcels"` |
+| `--timeout SECONDS` | `0` (no limit) | Step 2: longest time one layer's export may take. When it is exceeded, the export is stopped, the layer is marked `FAILED` and the run moves on to the next layer. |
 | `--sleep SECONDS` | `0` | Step 2: pause between exports. Fractions are allowed. |
 | `--status STATUS[,STATUS...]` | all | Step 2: export only the rows with these statuses: `PENDING`, `EXPORTING`, `DONE`, `FAILED`. `DONE` exports those rows again. |
 | `--item-id ID[,ID...]` | all | Step 2: export only the rows of these portal item ids |
