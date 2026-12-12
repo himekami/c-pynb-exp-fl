@@ -27,7 +27,8 @@ Steps
   3. After each layer, save its export status in the same CSV, in the status
      column (DONE, FAILED, ...).
   4. Later runs refer to the CSV for the next layer to export and skip the
-     layers already exported. Step 1 runs again only with --refresh (to pick
+     layers already exported. --status and --item-id export only the rows
+     with the given statuses and/or item ids; other rows are left as they are. Step 1 runs again only with --refresh (to pick
      up new layers), or when the CSV does not exist yet.
 
 Log file: everything the script writes to stdout and stderr is also appended
@@ -420,6 +421,8 @@ class Settings:
     query_only: bool = False
     refresh: bool = False
     owners: Tuple[str, ...] = ()          # step 1: only these owners (empty: all)
+    statuses: Tuple[str, ...] = ()        # step 2: only rows with these statuses (empty: all)
+    item_ids: Tuple[str, ...] = ()        # step 2: only rows of these items (empty: all)
     exclude_owners: Tuple[str, ...] = ()  # step 1: never these owners
 
 
@@ -568,21 +571,36 @@ def query_portal(client: PortalClient, settings: Settings, query: Optional[str] 
 # Steps 2-4: export from the CSV, saving each status in it
 # ---------------------------------------------------------------------------
 
-def next_layers(jobs: List[Job], force: bool, exists: Callable[[str], bool] = os.path.exists) -> Dict[str, int]:
+#: Statuses --status can select
+SELECTABLE_STATUSES = (PENDING, EXPORTING, DONE, FAILED)
+
+
+def next_layers(jobs: List[Job], force: bool, exists: Callable[[str], bool] = os.path.exists,
+                statuses: Sequence[str] = (), item_ids: Sequence[str] = ()) -> Tuple[Dict[str, int], List[Job]]:
     """
-    Step 4: decide from the CSV statuses which layers to export. Sets those to
-    PENDING and returns the statuses as they were found.
-      DONE, output exists           skipped (exported again only with --force)
+    Step 4: decide from the CSV statuses which layers to export, and set those
+    to PENDING. Returns the statuses as they were found, and the rows selected
+    by --status / --item-id (all rows when neither is given). Of those:
+      DONE, output exists           skipped (exported again with --force, or --status DONE)
       DONE, output missing          exported again
       PENDING                       exported
       EXPORTING                     exported again (the run was interrupted during it)
       FAILED                        retried
       SKIPPED                       left alone
+    Rows not selected keep their status.
     """
+    wanted_status = {x.upper() for x in statuses}
+    wanted_items = {x.lower() for x in item_ids}
     found: Dict[str, int] = {}
+    selected: List[Job] = []
     for j in jobs:
         j.status = (j.status or PENDING).upper()
         found[j.status] = found.get(j.status, 0) + 1
+        if wanted_status and j.status not in wanted_status:
+            continue
+        if wanted_items and j.item_id.lower() not in wanted_items:
+            continue
+        selected.append(j)
         if j.status == SKIPPED:
             continue
         if not (j.layer_url and j.path):  # e.g. a service whose layers could not be listed
@@ -593,11 +611,11 @@ def next_layers(jobs: List[Job], force: bool, exists: Callable[[str], bool] = os
             j.status, j.message = PENDING, "interrupted during export; exporting again"
         elif j.status == FAILED:
             j.status = PENDING  # the old message stays until the retry replaces it
-        elif j.status == DONE and (force or not exists(j.path)):
-            j.status, j.message = PENDING, "" if force else "export missing; exporting again"
+        elif j.status == DONE and (force or DONE in wanted_status or not exists(j.path)):
+            j.status, j.message = PENDING, "" if force or DONE in wanted_status else "export missing; exporting again"
         elif j.status not in (DONE, PENDING):
             j.status = PENDING  # an unknown status, e.g. edited by hand
-    return found
+    return found, selected
 
 
 def export_layer(arcpy: Any, job: Job) -> int:
@@ -625,24 +643,36 @@ def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], Non
                     before_export: Callable[[], None] = lambda: None) -> Dict[str, int]:
     """Iterate through the CSV and export its layers one at a time, saving each status in the CSV."""
     jobs = read_csv(settings.csv_path)
-    found = next_layers(jobs, settings.force, arcpy.Exists)
-    todo = [j for j in jobs if j.status == PENDING]
+    found, selected = next_layers(jobs, settings.force, arcpy.Exists, settings.statuses, settings.item_ids)
+    todo = [j for j in selected if j.status == PENDING]
     for j in todo:  # a row from an older CSV that pointed at a shapefile
         if not in_gdb(j.path):
             j.filename = os.path.splitext(j.filename)[0] + GDB
             j.path = layer_path(settings.out_dir, j.filename)
     log.info("Step 2: %s has %d layer(s) (%s); %d to export", settings.csv_path, len(jobs),
              ", ".join("{} {}".format(n, s) for s, n in sorted(found.items())) or "empty", len(todo))
-    if found.get(EXPORTING):
+    selecting = bool(settings.statuses or settings.item_ids)
+    if selecting:
+        log.info("Selected %d of %d row(s)%s%s", len(selected), len(jobs),
+                 "; status: " + ", ".join(settings.statuses) if settings.statuses else "",
+                 "; item id: " + ", ".join(settings.item_ids) if settings.item_ids else "")
+        missing = sorted({i.lower() for i in settings.item_ids} - {j.item_id.lower() for j in jobs})
+        if missing:
+            log.warning("Item id(s) not in the CSV: %s. Run with --refresh if they are new in the portal.",
+                        ", ".join(missing))
+    elif found.get(EXPORTING):
         log.info("The last run was interrupted; carrying on from the CSV")
-    stuck = sum(1 for j in jobs if j.status == FAILED)
+    stuck = sum(1 for j in selected if j.status == FAILED)
     if stuck:
         log.warning("%d row(s) have no layer URL to export (their service could not be listed). "
                     "Run with --refresh to query the portal for them again.", stuck)
 
     out = CsvFile(settings.csv_path)
     out.save(jobs)
-    if not todo:
+    if not todo and selecting:
+        log.info("Nothing to export among the selected rows. Rows already DONE are exported again only "
+                 "with --force or --status DONE.")
+    elif not todo:
         log.info("Nothing to export. Use --refresh to query the portal for new layers, "
                  "or --force to export everything again.")
     for n, j in enumerate(todo, start=1):
@@ -662,9 +692,9 @@ def export_from_csv(arcpy: Any, settings: Settings, sleep: Callable[[float], Non
         j.updated_at = now_text()
         out.save(jobs)  # step 3: save the result
 
-    totals = totals_of(jobs)
-    log.info("Done: %(DONE)d exported, %(FAILED)d failed, %(SKIPPED)d skipped. Statuses: %(csv)s",
-             dict(totals, csv=settings.csv_path))
+    totals = totals_of(selected)  # the exit code reflects the selected rows only
+    log.info("Done%s: %d DONE, %d FAILED, %d SKIPPED. Statuses: %s", " (selected rows)" if selecting else "",
+             totals[DONE], totals[FAILED], totals[SKIPPED], settings.csv_path)
     return totals
 
 
@@ -721,6 +751,14 @@ def _names(text: str) -> List[str]:
     return names
 
 
+def _statuses(text: str) -> List[str]:
+    names = [n.strip().upper() for n in text.split(",") if n.strip()]
+    bad = [n for n in names if n not in SELECTABLE_STATUSES]
+    if not names or bad:
+        raise argparse.ArgumentTypeError("choose from {}".format(", ".join(SELECTABLE_STATUSES)))
+    return names
+
+
 def _unique(groups: Iterable[List[str]]) -> Tuple[str, ...]:
     seen: Dict[str, str] = {}
     for group in groups:
@@ -773,6 +811,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--query", help='Step 1: extra portal search terms, e.g. \'tags:"parcels"\'')
     p.add_argument("--sleep", type=_non_negative_seconds, default=0.0, metavar="SECONDS",
                    help="Step 2: pause this many seconds between exports to throttle the run (default: 0)")
+    p.add_argument("--status", dest="statuses", action="append", type=_statuses, default=[],
+                   metavar="STATUS[,STATUS...]",
+                   help="Step 2: export only the rows with these CSV statuses: {}. DONE exports those rows "
+                        "again. Other rows are left as they are. Repeat it or separate with commas".format(
+                            ", ".join(SELECTABLE_STATUSES)))
+    p.add_argument("--item-id", dest="item_ids", action="append", type=_names, default=[], metavar="ID[,ID...]",
+                   help="Step 2: export only the rows of these portal item ids. Combined with --status, a row "
+                        "must match both. Repeat it or separate with commas")
     p.add_argument("--refresh", action="store_true",
                    help="Run step 1 again even though the CSV exists, to pick up new layers. "
                         "Layers already DONE stay done.")
@@ -791,6 +837,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         p.error("--password needs --username")
     args.owners = _unique(args.owners)
     args.exclude_owners = _unique(args.exclude_owners)
+    args.statuses = _unique(args.statuses)
+    args.item_ids = _unique(args.item_ids)
     both = {o.lower() for o in args.owners} & {o.lower() for o in args.exclude_owners}
     if both:
         p.error("an owner cannot be in both --owner and --exclude-owner: {}".format(", ".join(sorted(both))))
@@ -935,6 +983,7 @@ def _main(args: argparse.Namespace, csv_path: str, transport: Optional[Transport
         max_items=args.max_items, sleep_seconds=args.sleep, force=args.force,
         query_only=args.query_only, refresh=args.refresh,
         owners=args.owners, exclude_owners=args.exclude_owners,
+        statuses=args.statuses, item_ids=args.item_ids,
     )
     try:
         totals = run(arcpy, client, settings, args.query, before_export=session.keep_fresh)

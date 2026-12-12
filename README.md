@@ -50,6 +50,24 @@ python export_feature_layers.py --portal-url https://gis.example.com/portal --cs
 
 Owner names must match exactly; case is ignored. The owner filters, `--query` and `--max-items` apply to step 1 only. If the CSV already exists, step 1 is skipped and the script warns that the filters weren't used: add `--refresh` to query the portal again with them. With `--refresh`, layers of owners now filtered out drop out of the CSV; their exported geodatabases stay on disk.
 
+To export only some rows of the CSV, select them by status and/or item id:
+
+```bat
+:: retry only the layers that failed
+python export_feature_layers.py --portal-url https://gis.example.com/portal --csv-file D:\exports\layers.csv --token --status FAILED
+
+:: export two items again, even though they are DONE
+python export_feature_layers.py --portal-url https://gis.example.com/portal --csv-file D:\exports\layers.csv --token --item-id 9f2c...e1,4b7a...03 --status DONE
+
+:: export what is left of one item (its DONE layers are skipped)
+python export_feature_layers.py --portal-url https://gis.example.com/portal --csv-file D:\exports\layers.csv --token --item-id 9f2c...e1
+```
+
+- **Combining them:** with both `--status` and `--item-id`, a row must match both.
+- **Several values:** repeat the option or separate values with commas. Case is ignored.
+- **Rows not selected** keep their status in the CSV, even `EXPORTING`, and aren't counted in the exit code.
+- **Item ids not in the CSV** are listed in a warning; run with `--refresh` if they're new in the portal.
+
 To try it on a few items first:
 
 ```bat
@@ -73,6 +91,8 @@ python export_feature_layers.py --portal-url https://gis.example.com/portal --cs
 | `--exclude-owner USER[,USER...]` | | Step 1: leave out items owned by these users |
 | `--query TERMS` | | Step 1: extra portal search terms, e.g. `tags:"parcels"` |
 | `--sleep SECONDS` | `0` | Step 2: pause between exports. Fractions are allowed. |
+| `--status STATUS[,STATUS...]` | all | Step 2: export only the rows with these statuses: `PENDING`, `EXPORTING`, `DONE`, `FAILED`. `DONE` exports those rows again. |
+| `--item-id ID[,ID...]` | all | Step 2: export only the rows of these portal item ids |
 | `--query-only` | | Run step 1 only: save the CSV and export nothing |
 | `--refresh` | | Run step 1 again although the CSV exists, to pick up new layers. Layers already `DONE` stay done. |
 | `--force` | | Export again the layers already exported |

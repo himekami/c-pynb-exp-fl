@@ -565,6 +565,54 @@ class RunTests(unittest.TestCase):
                   "--owner", "gis_admin", "--refresh")
         self.assertEqual({k[0] for k in self.rows()}, {"a1"}, "--refresh applies the owner filter")
 
+    def first_run(self):
+        """a1 DONE, b2/0 DONE, b2/1 FAILED, b2/5 DONE (table), d4 FAILED (no layer URL), e5 DONE"""
+        self.main(make_fake_arcpy(COUNTS, fail={SERVER + "/Transport/FeatureServer/1"}), make_portal(ITEMS, SERVICES))
+
+    def exported(self, *extra):
+        fake = make_fake_arcpy(COUNTS)
+        with self.assertLogs("export_feature_layers", "INFO") as logs:
+            code = self.main(fake, make_portal(ITEMS, SERVICES), *extra)
+        return code, [c[1] for c in fake.calls if c[0] == "export"], logs.output
+
+    def test_select_by_status(self):
+        self.first_run()
+        code, urls, _ = self.exported("--status", "failed")
+        self.assertEqual(urls, [SERVER + "/Transport/FeatureServer/1"])
+        self.assertEqual(code, 1, "d4 is selected too and still cannot be exported")
+        self.assertEqual(self.rows()[("b2", "1")]["status"], "DONE")
+
+        code, urls, _ = self.exported("--status", "DONE", "--item-id", "e5")
+        self.assertEqual(urls, [SERVER + "/Parcels2/FeatureServer/3"], "--status DONE exports done rows again")
+        self.assertEqual(code, 0, "the exit code covers the selected rows only")
+
+    def test_select_by_item_id(self):
+        self.first_run()
+        self.set_status(("e5", "3"), "EXPORTING")
+        code, urls, logs = self.exported("--item-id", "B2,zz9")
+        self.assertEqual(urls, [SERVER + "/Transport/FeatureServer/1"], "done layers of the item are skipped")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows()[("e5", "3")]["status"], "EXPORTING", "rows not selected are left as they are")
+        self.assertTrue(any("not in the CSV: zz9" in m for m in logs))
+
+        code, urls, _ = self.exported("--item-id", "a1", "--item-id", "e5", "--force")
+        self.assertEqual(urls, [SERVER + "/Parcels/FeatureServer/0", SERVER + "/Parcels2/FeatureServer/3"])
+
+    def test_status_and_item_id_must_both_match(self):
+        self.first_run()
+        code, urls, logs = self.exported("--status", "FAILED", "--item-id", "a1")
+        self.assertEqual((code, urls), (0, []))
+        self.assertTrue(any("Selected 0 of 6" in m for m in logs))
+        self.assertTrue(any("Nothing to export among the selected rows" in m for m in logs))
+
+    def test_status_option_parsing(self):
+        args = efl.parse_args(["--portal-url", PORTAL, "--status", "failed,Pending", "--status", "FAILED",
+                               "--item-id", "abc"])
+        self.assertEqual((args.statuses, args.item_ids), (("FAILED", "PENDING"), ("abc",)))
+        for bad in (["--status", "SKIPPED"], ["--status", "nope"], ["--status", ","]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                efl.parse_args(["--portal-url", PORTAL] + bad)
+
     def test_owner_option_parsing(self):
         args = efl.parse_args(["--portal-url", PORTAL, "--owner", " a , b", "--exclude-owner", "c"])
         self.assertEqual((args.owners, args.exclude_owners), (("a", "b"), ("c",)))
